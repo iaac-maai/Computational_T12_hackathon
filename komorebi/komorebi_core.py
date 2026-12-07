@@ -208,31 +208,44 @@ def blur_values_masked(values, nu, nv, radius=1, mask=None):
     return out
 
 
-def project_holes(positions, radii, sun_dir, wall_depth, floor_h):
+def project_holes(positions, radii, sun_dir, wall_depth, floor_h,
+                  room_width=None, screen_y=0.0):
     """Project wall holes onto the floor and return (x, y, rx, ry) ellipses.
 
     Wall coordinates are (x, z) on y=0. sun_dir points from the sun into the
     room, so valid directions have dy > 0 and dz < 0. floor_h is accepted as
     part of the room parameters; the floor is z=0 as defined by this model.
+
+    room_width: if given, patches with any part outside 0..room_width
+    (x - rx < 0 or x + rx > room_width) are dropped (the side walls of the
+    room block them). Patches reaching past wall_depth (y + ry) are dropped.
+    screen_y: y of the hole plane. Negative = a screen standing outside the
+    wall (e.g. -0.3 for a screen 0.3 m in front of the facade). Patches that
+    would land at y < 0 hit the ground outside the room and are dropped.
     """
     dx, dy, dz = sun_dir
     if dy <= 0.0 or dz >= 0.0:
         raise ValueError("sun_dir must point into the room and down (dy > 0, dz < 0).")
     if wall_depth < 0.0:
         raise ValueError("wall_depth must be non-negative.")
+    if room_width is not None and room_width < 0.0:
+        raise ValueError("room_width must be non-negative.")
     projected = []
     for position, radius in zip(positions, radii):
         if radius <= 0.0:
             continue
         x, z = position
         t = -float(z) / dz
-        floor_y = t * dy
-        if floor_y > wall_depth:
-            continue
+        floor_y = screen_y + t * dy
         floor_x = x + t * dx
         # Axis-aligned radii of the projected circular patch's bounds.
         rx = radius * math.sqrt(1.0 + (dx / dz) ** 2)
         ry = radius * abs(dy / dz)
+        if floor_y + ry > wall_depth or floor_y < 0.0:
+            continue
+        if room_width is not None and (floor_x - rx < 0.0 or
+                                       floor_x + rx > room_width):
+            continue
         projected.append((floor_x, floor_y, rx, ry))
     return projected
 

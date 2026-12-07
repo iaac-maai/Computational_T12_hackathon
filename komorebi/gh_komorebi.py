@@ -24,15 +24,31 @@ Inputs (name : type hint, access, default when empty)
   area_mode    : bool,     item, False     (True: hole area follows brightness)
   sun_dir      : Vector3d, item, none      (sun -> ground, e.g. Ladybug vector)
   room_depth   : float,    item, 5.0       (metres; light beyond it is dropped)
+  room_width   : float,    item, wall width (metres; light whose centre falls
+                                            outside 0..room_width from the
+                                            wall's left edge, seen from
+                                            outside, is dropped: side walls)
   flip_normal  : bool,     item, False     (True if the face normal points
                                             into the room instead of outside)
-Outputs: holes, radii, achieved_openness, hole_count, light, info
+  screen_offset    : float, item, 0.0      (metres; moves the 3D screen along
+                                            the outward normal, e.g. 0.3 to
+                                            stand in front of a facade; light
+                                            is projected from this plane)
+  screen_thickness : float, item, 0.02     (metres; 3D screen thickness,
+                                            extruded outward)
+  build_screen     : bool,  item, False    (True builds the 3D screen; keep
+                                            False while designing, it is slow)
+All metre inputs are multiplied by units_scale.
+Outputs: holes, radii, achieved_openness, hole_count, light, screen, info
+  holes  : hole curves on the face itself (not moved by screen_offset)
+  screen : closed perforated solid (Brep), planar faces only
 
 Save the .gh file in the same folder as komorebi_core.py.
 """
 import os
 import sys
 import math
+import time
 
 # ---- find komorebi_core.py: folder of the saved .gh file -------------------
 # (__file__ is not reliable inside a GH component)
@@ -47,14 +63,18 @@ import clr
 clr.AddReference("System.Drawing")
 from System.Drawing import Bitmap
 
+import Rhino
 import Rhino.Geometry as rg
+from System.Collections.Generic import List
 import komorebi_core as core
 
 # Inputs that were not created on the component count as empty (None).
 for _name in ["S", "source", "img", "seed", "NU", "NV", "contrast", "gamma",
               "invert", "blur", "shape", "units_scale", "openness", "gradient",
               "closed_at", "att_pts", "att_strength", "att_falloff", "web",
-              "thickness", "area_mode", "sun_dir", "room_depth", "flip_normal"]:
+              "thickness", "area_mode", "sun_dir", "room_depth", "flip_normal",
+              "room_width", "screen_offset", "screen_thickness",
+              "build_screen"]:
     if _name not in globals():
         globals()[_name] = None
 
@@ -133,9 +153,18 @@ room_depth = _num(room_depth, 5.0)         # noqa: F821
 flip_normal = bool(flip_normal)            # noqa: F821
 closed_at = "bottom" if _text(closed_at, "top") == "bottom" else "top"  # noqa: F821
 area_mode = bool(area_mode)                # noqa: F821
+room_width = None if room_width is None else float(room_width)  # noqa: F821
+screen_offset = _num(screen_offset, 0.0)          # noqa: F821
+screen_thickness = _num(screen_thickness, 0.02)   # noqa: F821
+build_screen = bool(build_screen)                 # noqa: F821
 
 if units_scale <= 0.0:
     raise ValueError("units_scale must be greater than zero.")
+if room_width is not None and room_width <= 0.0:
+    raise ValueError("room_width must be greater than zero (leave empty for "
+                     "the wall width).")
+if screen_thickness <= 0.0:
+    raise ValueError("screen_thickness must be greater than zero.")
 if source not in ("image", "cells", "leaves", "branches"):
     raise ValueError("source must be image, cells, leaves or branches.")
 if shape not in ("circle", "hexagon"):
@@ -146,6 +175,7 @@ radii = []
 achieved_openness = 0.0
 hole_count = 0
 light = []
+screen = None
 info = "No surface provided."
 
 if S is not None and NU > 0 and NV > 0:    # noqa: F821
@@ -322,6 +352,7 @@ if S is not None and NU > 0 and NV > 0:    # noqa: F821
     achieved_openness = round(achieved * 100.0, 1)
 
     # ---- hole curves: local frame per sample (x along wall, y up the wall) --
+    hole_centres = []
     for (u, v), point, r, ok_sample in zip(sample_uv, sample_pts, radii,
                                            valid_samples):
         if r <= 0.0 or not ok_sample:
@@ -340,7 +371,79 @@ if S is not None and NU > 0 and NV > 0:    # noqa: F821
             for cx, cy in corners + [corners[0]]:
                 polyline.Add(plane.PointAt(cx, cy))
             holes.append(rg.PolylineCurve(polyline))
+        hole_centres.append((point, r))
         hole_count += 1
+
+    # ---- 3D screen: planar face with holes, offset, extruded into a solid ---
+    doc = Rhino.RhinoDoc.ActiveDoc
+    tol = doc.ModelAbsoluteTolerance if doc is not None else 0.001 * units_scale
+    offset_m = screen_offset * units_scale
+    if not build_screen:
+        screen_note = "Screen: off (set build_screen to True to build it)."
+    elif not face.IsPlanar(tol):
+        screen_note = ("Screen: skipped, the face is curved (only planar faces "
+                       "get a 3D screen).")
+    else:
+        t_start = time.perf_counter()
+        # Outer boundary plus any inner trims (e.g. window openings).
+        loops = [loop.To3dCurve() for loop in face_brep.Loops]
+        curves = List[rg.Curve]()
+        for loop_curve in loops:
+            curves.Add(loop_curve)
+        # A hole that touches a trim edge would break the planar face: skip it
+        # in the screen (it stays in the holes output).
+        cut_edge = 0
+        for hole_curve, (centre, r) in zip(holes, hole_centres):
+            touches = False
+            for loop_curve in loops:
+                ok, t = loop_curve.ClosestPoint(centre)
+                if ok and centre.DistanceTo(loop_curve.PointAt(t)) < r + tol:
+                    touches = True
+                    break
+            if touches:
+                cut_edge += 1
+            else:
+                curves.Add(hole_curve)
+        planar = rg.Brep.CreatePlanarBreps(curves, tol)
+        solids = []
+        if planar:
+            move = rg.Transform.Translation(_v(normal.X * offset_m,
+                                               normal.Y * offset_m,
+                                               normal.Z * offset_m))
+            depth = screen_thickness * units_scale
+            path = rg.LineCurve(rg.Point3d(0.0, 0.0, 0.0),
+                                rg.Point3d(normal.X * depth, normal.Y * depth,
+                                           normal.Z * depth))
+            for plate in planar:
+                plate.Transform(move)
+                solid = plate.Faces[0].CreateExtrusion(path, True)
+                if solid is None:
+                    continue
+                if solid.SolidOrientation == rg.BrepSolidOrientation.Inward:
+                    solid.Flip()
+                solids.append(solid)
+        build_s = time.perf_counter() - t_start
+        if not solids:
+            screen_note = ("Screen: failed to build ({} hole curves). Check that "
+                           "the hole curves do not overlap.".format(
+                               curves.Count - len(loops)))
+        else:
+            screen = solids[0] if len(solids) == 1 else solids
+            closed = all(s.IsSolid for s in solids)
+            screen_note = ("Screen: {} perforated solid(s), {} holes, offset {:.4g}, "
+                           "thickness {:.4g}, closed: {}; built in {:.2f} s.".format(
+                               len(solids), curves.Count - len(loops),
+                               offset_m, screen_thickness * units_scale,
+                               closed, build_s))
+            if len(planar) != 1:
+                screen_note += (" Expected 1 planar face, got {}.".format(
+                    len(planar)))
+        if cut_edge:
+            screen_note += (" {} holes touch the face edge and are left out "
+                            "of the screen.".format(cut_edge))
+        if build_s > 3.0:
+            screen_note += (" Slow: keep build_screen False while designing "
+                            "and turn it on for the final model.")
 
     # ---- sun: light patches on a floor at the face's lowest Z --------------
     sun_note = "Sun: no sun_dir given."
@@ -358,22 +461,42 @@ if S is not None and NU > 0 and NV > 0:    # noqa: F821
             sun_note = ("Sun: sun is behind the wall (no light enters). If the "
                         "sun should hit this facade, toggle flip_normal.")
         else:
-            floor_origin = rg.Point3d(center_point.X, center_point.Y, min_z)
+            centre_floor = rg.Point3d(center_point.X, center_point.Y, min_z)
+
+            def _wall_x(p):
+                return _dot(_v(p.X - centre_floor.X, p.Y - centre_floor.Y, 0.0),
+                            x_axis)
+
+            # Left edge of the trimmed face (seen from outside) = room x 0.
+            edge_pts = [vertex.Location for vertex in face_brep.Vertices]
+            outer = face.OuterLoop.To3dCurve()
+            for t in outer.DivideByCount(200, True) or []:
+                edge_pts.append(outer.PointAt(t))
+            left_x = min(_wall_x(p) for p in edge_pts)
+            floor_origin = _offset(centre_floor, x_axis, left_x)
+            room_w = width if room_width is None else room_width * units_scale
+
+            # Light starts at the offset screen plane, not the wall itself.
+            screen_y = -offset_m * math.sqrt(normal.X ** 2 + normal.Y ** 2)
             wall_pos, wall_r = [], []
-            for point, r, ok_sample in zip(sample_pts, radii, valid_samples):
+            for (u, v), point, r, ok_sample in zip(sample_uv, sample_pts, radii,
+                                                   valid_samples):
                 if r <= 0.0 or not ok_sample:
                     continue
-                d = _v(point.X - floor_origin.X, point.Y - floor_origin.Y, 0.0)
-                wall_pos.append((_dot(d, x_axis), point.Z - min_z))
+                if offset_m != 0.0:
+                    point = _offset(point, _outward_normal(u, v), offset_m)
+                wall_pos.append((_wall_x(point) - left_x, point.Z - min_z))
                 wall_r.append(r)
             patches = core.project_holes(wall_pos, wall_r, local_sun,
-                                         room_depth * units_scale, z_span)
+                                         room_depth * units_scale, z_span,
+                                         room_width=room_w, screen_y=screen_y)
             for fx, fy, rx, ry in patches:
                 centre = _offset(floor_origin, x_axis, fx, into_room, fy)
                 plane = rg.Plane(centre, x_axis, into_room)
                 light.append(rg.Ellipse(plane, rx, ry).ToNurbsCurve())
-            sun_note = "Sun: {} light patches on the floor at Z={:.3f}.".format(
-                len(light), min_z)
+            sun_note = ("Sun: {} light patches on the floor at Z={:.3f} "
+                        "(room width {:.3f}, from screen offset {:.4g}).").format(
+                len(light), min_z, room_w, offset_m)
 
     skipped = sum(1 for ok_sample in valid_samples if not ok_sample)
     planar_note = "" if face.IsPlanar() else (
@@ -381,11 +504,12 @@ if S is not None and NU > 0 and NV > 0:    # noqa: F821
     info = ("Source: {}; shape: {}; holes: {}; samples outside the trim: {}.\n"
             "Width: {:.3f} model units; height: {:.3f} model units; "
             "area: {:.3f} model units^2. Hole radius {:.4g}-{:.4g}.\n"
-            "Unit note: web, thickness, att_falloff and room_depth are "
-            "multiplied by units_scale={:.6g} (use 1000 for mm models).\n"
-            "{}{}").format(
+            "Unit note: web, thickness, att_falloff, room_depth, room_width, "
+            "screen_offset and screen_thickness are multiplied by "
+            "units_scale={:.6g} (use 1000 for mm models).\n"
+            "{}{}\n{}").format(
                 source, shape, hole_count, skipped, width, height, face_area,
-                r_min, r_max, units_scale, sun_note, planar_note)
+                r_min, r_max, units_scale, sun_note, planar_note, screen_note)
     if achieved < openness - 0.005:
         info += ("\nTarget openness not reachable with this grid/web; "
                  "use more cells or a smaller web.")

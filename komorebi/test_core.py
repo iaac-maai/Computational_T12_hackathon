@@ -35,6 +35,43 @@ assert len(patches) == 1
 assert abs(patches[0][0] - 2.0) < 1e-12
 assert abs(patches[0][1] - 1.5) < 1e-12
 
+# room_width: the side walls block patches whose centre x is outside 0..W.
+sun_side = (0.5, 1.0, -1.0)                 # light moves +0.5 x per metre down
+side_pos = [(0.2, 1.0), (2.0, 1.0), (3.7, 1.0)]
+side_r = [0.05, 0.05, 0.05]
+all_side = project_holes(side_pos, side_r, sun_side, 5.0, 3.0)
+assert [round(p[0], 9) for p in all_side] == [0.7, 2.5, 4.2]
+assert project_holes(side_pos, side_r, sun_side, 5.0, 3.0, None) == all_side
+clipped = project_holes(side_pos, side_r, sun_side, 5.0, 3.0, room_width=4.0)
+assert [round(p[0], 9) for p in clipped] == [0.7, 2.5]
+assert project_holes(side_pos, side_r, (-4.0, 1.0, -1.0), 5.0, 3.0,
+                     room_width=4.0) == []    # every patch lands at x < 0
+# A patch is dropped if any part crosses a side wall, not only its centre.
+# rx = 0.05 * sqrt(1.25) = 0.0559: centres at 0.03 and 3.95 are inside 0..4,
+# but their edges reach -0.026 and 4.006.
+edge_pos = [(-0.47, 1.0), (3.45, 1.0), (1.0, 1.0)]
+edge_kept = project_holes(edge_pos, side_r, sun_side, 5.0, 3.0, room_width=4.0)
+assert [round(p[0], 9) for p in edge_kept] == [1.5]
+assert len(project_holes(edge_pos, side_r, sun_side, 5.0, 3.0)) == 3
+# Same for depth: centre y 1.5, ry 0.1 -> the patch reaches y 1.6.
+assert project_holes([(2.0, 1.5)], [0.1], (0.0, 1.0, -1.0), 1.55, 3.0) == []
+assert len(project_holes([(2.0, 1.5)], [0.1], (0.0, 1.0, -1.0), 1.6, 3.0)) == 1
+try:
+    project_holes(side_pos, side_r, sun_side, 5.0, 3.0, room_width=-1.0)
+except ValueError:
+    pass
+else:
+    raise AssertionError("A negative room_width must be rejected.")
+
+# screen_y: a screen 0.3 in front of the wall moves every patch 0.3 towards
+# the wall; patches that would land outside the room (y < 0) are dropped.
+offset_patches = project_holes([(2.0, 1.5), (2.0, 0.2)], [0.1, 0.1],
+                               (0.0, 1.0, -1.0), 5.0, 3.0, screen_y=-0.3)
+assert len(offset_patches) == 1
+assert abs(offset_patches[0][1] - 1.2) < 1e-12
+assert project_holes([(2.0, 1.5)], [0.1], (0.0, 1.0, -1.0), 5.0, 3.0,
+                     screen_y=0.0) == patches
+
 random.seed(17)
 values = [0.2 + random.random() * 0.8 for _ in range(1000)]
 target = 0.10
