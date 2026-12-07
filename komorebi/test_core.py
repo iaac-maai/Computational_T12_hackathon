@@ -1,7 +1,8 @@
 """Small plain-Python checks for komorebi_core."""
 import random
 
-from komorebi_core import (adjust_values, blur_values, project_holes,
+from komorebi_core import (adjust_values, blur_values, blur_values_masked,
+                           project_holes,
                            scale_to_openness, preset_cells, preset_leaves,
                            preset_branches, hole_area, hole_polygon)
 
@@ -11,6 +12,16 @@ assert adjust_values([0.0, 0.2, 0.5, 1.0], 1.0, 1.0) == [0.0, 0.2, 0.5, 1.0]
 
 constant = [0.37] * 20
 assert blur_values(constant, 5, 4, 2) == constant
+
+random.seed(3)
+grid = [random.random() for _ in range(6 * 5)]
+assert blur_values_masked(grid, 6, 5, 1, [True] * 30) == blur_values(grid, 6, 5, 1)
+assert blur_values_masked(grid, 6, 5, 1) == blur_values(grid, 6, 5, 1)
+# Cells outside the face stay 0 and do not darken the cells next to them.
+mask = [i % 6 < 4 for i in range(30)]
+masked_in = [0.8 if m else 0.0 for m in mask]
+masked_out = blur_values_masked(masked_in, 6, 5, 2, mask)
+assert all(v == (0.8 if m else 0.0) for v, m in zip(masked_out, mask))
 
 try:
     project_holes([(1.0, 1.0)], [0.1], (0.0, 0.0, -1.0), 5.0, 3.0)

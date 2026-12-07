@@ -1,12 +1,32 @@
 """Rhino 8 Grasshopper Python 3 component script for KOMOREBI.
 
-Component inputs (set Type hint S to Brep):
-  S (BrepFace or one-face Brep), img (str, full path), NU (int), NV (int),
-  units_scale (float; 1 for metres, 1000 for millimetres), openness (float, 0-1),
-  gradient (float), closed_at (str: "top"/"bottom"), att_pts (list, Point3d),
-  att_strength (float), att_falloff (float, m), web (float, m),
-  thickness (float, m), area_mode (bool)
-Component outputs: circles, radii, achieved_openness, hole_count, info
+Inputs (name : type hint, access, default when empty)
+  S            : Brep,     item, required  (BrepFace or a one-face Brep)
+  source       : str,      item, "image"   ("image"/"cells"/"leaves"/"branches")
+  img          : str,      item, none      (full image path; needed for "image")
+  seed         : int,      item, 1         (preset random seed)
+  NU           : int,      item, 40        (columns along the wall)
+  NV           : int,      item, 20        (rows, bottom to top)
+  contrast     : float,    item, 1.0
+  gamma        : float,    item, 1.0
+  invert       : bool,     item, False
+  blur         : int,      item, 0         (box blur radius in grid cells)
+  shape        : str,      item, "circle"  ("circle"/"hexagon")
+  units_scale  : float,    item, 1.0       (1 for metres, 1000 for millimetres)
+  openness     : float,    item, 0.30      (target open fraction, 0-1)
+  gradient     : float,    item, 0.0       (0 = off, 1 = closed edge fully shut)
+  closed_at    : str,      item, "top"     ("top"/"bottom")
+  att_pts      : Point3d,  list, empty     (attractors, e.g. window centres)
+  att_strength : float,    item, 0.6
+  att_falloff  : float,    item, 0.8       (metres)
+  web          : float,    item, 0.010     (metres of metal between holes)
+  thickness    : float,    item, 0.003     (metres; min hole diameter)
+  area_mode    : bool,     item, False     (True: hole area follows brightness)
+  sun_dir      : Vector3d, item, none      (sun -> ground, e.g. Ladybug vector)
+  room_depth   : float,    item, 5.0       (metres; light beyond it is dropped)
+  flip_normal  : bool,     item, False     (True if the face normal points
+                                            into the room instead of outside)
+Outputs: holes, radii, achieved_openness, hole_count, light, info
 
 Save the .gh file in the same folder as komorebi_core.py.
 """
@@ -41,7 +61,59 @@ def _num(x, default):
     return default if x is None else float(x)
 
 
+def _int(x, default):
+    return default if x is None else int(x)
+
+
+def _text(x, default):
+    return default if x is None or str(x).strip() == "" else str(x).strip().lower()
+
+
+# Small vector helpers with explicit components (avoids relying on .NET
+# struct operators / in-place methods through pythonnet).
+def _v(x, y, z):
+    return rg.Vector3d(x, y, z)
+
+
+def _dot(a, b):
+    return a.X * b.X + a.Y * b.Y + a.Z * b.Z
+
+
+def _cross(a, b):
+    return _v(a.Y * b.Z - a.Z * b.Y, a.Z * b.X - a.X * b.Z, a.X * b.Y - a.Y * b.X)
+
+
+def _unit(a):
+    length = math.sqrt(_dot(a, a))
+    if length < 1e-12:
+        return None
+    return _v(a.X / length, a.Y / length, a.Z / length)
+
+
+def _neg(a):
+    return _v(-a.X, -a.Y, -a.Z)
+
+
+def _offset(p, a, s, b=None, t=0.0):
+    """Point p + a*s (+ b*t)."""
+    x, y, z = p.X + a.X * s, p.Y + a.Y * s, p.Z + a.Z * s
+    if b is not None:
+        x, y, z = x + b.X * t, y + b.Y * t, z + b.Z * t
+    return rg.Point3d(x, y, z)
+
+
+Z_UP = _v(0.0, 0.0, 1.0)
+
 # ---- defaults for empty inputs ---------------------------------------------
+source = _text(source, "image")            # noqa: F821
+seed = _int(seed, 1)                       # noqa: F821
+NU = _int(NU, 40)                          # noqa: F821
+NV = _int(NV, 20)                          # noqa: F821
+contrast = _num(contrast, 1.0)             # noqa: F821
+gamma = _num(gamma, 1.0)                   # noqa: F821
+invert = bool(invert)                      # noqa: F821
+blur = _int(blur, 0)                       # noqa: F821
+shape = _text(shape, "circle")             # noqa: F821
 openness = _num(openness, 0.30)            # noqa: F821
 gradient = _num(gradient, 0.0)             # noqa: F821
 att_strength = _num(att_strength, 0.6)     # noqa: F821
@@ -49,29 +121,38 @@ att_falloff = _num(att_falloff, 0.8)       # noqa: F821
 web = _num(web, 0.010)                     # noqa: F821
 thickness = _num(thickness, 0.003)         # noqa: F821
 units_scale = _num(units_scale, 1.0)       # noqa: F821
-if units_scale <= 0.0:
-    raise ValueError("units_scale must be greater than zero.")
-closed_at = "bottom" if str(closed_at).lower() == "bottom" else "top"  # noqa: F821
+room_depth = _num(room_depth, 5.0)         # noqa: F821
+flip_normal = bool(flip_normal)            # noqa: F821
+closed_at = "bottom" if _text(closed_at, "top") == "bottom" else "top"  # noqa: F821
 area_mode = bool(area_mode)                # noqa: F821
 
-circles = []
+if units_scale <= 0.0:
+    raise ValueError("units_scale must be greater than zero.")
+if source not in ("image", "cells", "leaves", "branches"):
+    raise ValueError("source must be image, cells, leaves or branches.")
+if shape not in ("circle", "hexagon"):
+    raise ValueError("shape must be circle or hexagon.")
+
+holes = []
 radii = []
 achieved_openness = 0.0
 hole_count = 0
+light = []
 info = "No surface provided."
 
-if S is not None and img and NU and NV and int(NU) > 0 and int(NV) > 0:  # noqa: F821
-    nu, nv = int(NU), int(NV)              # noqa: F821
-    if not os.path.isfile(str(img)):       # noqa: F821
-        raise ValueError("Image not found (use a full path): " + str(img))
+if S is not None and NU > 0 and NV > 0:    # noqa: F821
+    nu, nv = NU, NV
+    if source == "image" and (not img or not os.path.isfile(str(img))):  # noqa: F821
+        raise ValueError("Image not found (use a full path): " + str(img))  # noqa: F821
 
     # Accept a BrepFace directly or a Brep with exactly one face.
-    if hasattr(S, "Faces"):
-        if S.Faces.Count != 1:
+    if hasattr(S, "Faces"):                # noqa: F821
+        if S.Faces.Count != 1:             # noqa: F821
             raise ValueError("S must be a Brep with exactly one face.")
-        face = S.Faces[0]
+        face = S.Faces[0]                  # noqa: F821
     else:
-        face = S
+        face = S                           # noqa: F821
+    face_brep = face.DuplicateFace(False)  # trimmed copy for area and bbox
 
     u_dom = face.Domain(0)
     v_dom = face.Domain(1)
@@ -87,6 +168,8 @@ if S is not None and img and NU and NV and int(NU) > 0 and int(NV) > 0:  # noqa:
     u_vertical = abs(u_dir.Z) / u_dir.Length if u_dir.Length > 0.0 else 0.0
     v_vertical = abs(v_dir.Z) / v_dir.Length if v_dir.Length > 0.0 else 0.0
     swap_axes = v_vertical < u_vertical
+    h_dir = v_dir if swap_axes else u_dir      # parameter axis along the wall
+    up_dir = u_dir if swap_axes else v_dir     # parameter axis up the wall
 
     # Width and height are lengths along the selected face parameter axes.
     if swap_axes:
@@ -98,49 +181,98 @@ if S is not None and img and NU and NV and int(NU) > 0 and int(NV) > 0:  # noqa:
     if width <= 0.0 or height <= 0.0:
         raise ValueError("Face must have non-zero width and height.")
 
-    area_props = rg.AreaMassProperties.Compute(face)
+    # Trimmed area (Compute(face) would pick the Surface overload = untrimmed).
+    area_props = rg.AreaMassProperties.Compute(face_brep)
     if area_props is None or area_props.Area <= 0.0:
         raise ValueError("Could not compute a positive area for the face.")
     face_area = area_props.Area
     area_props.Dispose()
 
-    # ---- sample the image on the grid --------------------------------------
-    bitmap = Bitmap(str(img))              # noqa: F821
-    try:
-        iw, ih = bitmap.Width, bitmap.Height
-        values, heights, positions, sample_uv = [], [], [], []
-        world_z = []
-        valid_samples = []
-        for j in range(nv):
-            vertical_n = (j + 0.5) / nv    # 0 bottom, 1 top
-            for i in range(nu):
-                horizontal_n = (i + 0.5) / nu
-                if swap_axes:
-                    un = vertical_n
-                    vn = horizontal_n
-                else:
-                    un = horizontal_n
-                    vn = vertical_n
-                px = min(iw - 1, int(horizontal_n * iw))
-                py = min(ih - 1, int((1.0 - vertical_n) * ih))
-                c = bitmap.GetPixel(px, py)
-                u = u_dom.ParameterAt(un)
-                v = v_dom.ParameterAt(vn)
-                point = face.PointAt(u, v)
-                relation = face.IsPointOnFace(u, v)
-                is_on_face = relation != rg.PointFaceRelation.Exterior
-                valid_samples.append(is_on_face)
-                world_z.append(point.Z)
-                sample_value = (0.299 * c.R + 0.587 * c.G + 0.114 * c.B) / 255.0
-                values.append(sample_value if is_on_face else 0.0)
-                heights.append(0.0)  # filled from world Z after finding face bounds
-                positions.append((horizontal_n * width, vertical_n * height))
-                sample_uv.append((u, v))
-    finally:
-        bitmap.Dispose()
+    # ---- wall frame: outward normal, x along the wall, z up -----------------
+    # BrepFace.NormalAt ignores OrientationIsReversed, so apply it here.
+    def _outward_normal(u, v):
+        n = face.NormalAt(u, v)
+        if face.OrientationIsReversed:
+            n = _neg(n)
+        if flip_normal:
+            n = _neg(n)
+        return n
+
+    normal = _outward_normal(u_mid, v_mid)
+    normal_h = _unit(_v(normal.X, normal.Y, 0.0))   # None for a horizontal face
+    if normal_h is not None:
+        into_room = _neg(normal_h)                  # local +y
+        x_axis = _cross(into_room, Z_UP)            # local +x (right, seen from outside)
+    else:
+        into_room = None
+        x_axis = None
+
+    # Orient the grid so row 0 is at the bottom and column 0 is on the left
+    # when seen from outside (fixes upside-down / mirrored images).
+    flip_v = up_dir.Z < 0.0
+    flip_h = x_axis is not None and _dot(h_dir, x_axis) < 0.0
+
+    def _grid_to_param(hn, vn):
+        if flip_h:
+            hn = 1.0 - hn
+        if flip_v:
+            vn = 1.0 - vn
+        un, wn = (vn, hn) if swap_axes else (hn, vn)
+        return u_dom.ParameterAt(un), v_dom.ParameterAt(wn)
+
+    def _param_to_grid(u, v):
+        un = u_dom.NormalizedParameterAt(u)
+        wn = v_dom.NormalizedParameterAt(v)
+        hn, vn = (wn, un) if swap_axes else (un, wn)
+        if flip_h:
+            hn = 1.0 - hn
+        if flip_v:
+            vn = 1.0 - vn
+        return hn, vn
+
+    # ---- sample grid -------------------------------------------------------
+    heights, positions, sample_uv, sample_pts = [], [], [], []
+    world_z = []
+    valid_samples = []
+    for j in range(nv):
+        vertical_n = (j + 0.5) / nv        # 0 bottom, 1 top
+        for i in range(nu):
+            horizontal_n = (i + 0.5) / nu
+            u, v = _grid_to_param(horizontal_n, vertical_n)
+            point = face.PointAt(u, v)
+            relation = face.IsPointOnFace(u, v)
+            valid_samples.append(relation != rg.PointFaceRelation.Exterior)
+            world_z.append(point.Z)
+            heights.append(0.0)  # filled from world Z after finding face bounds
+            positions.append((horizontal_n * width, vertical_n * height))
+            sample_uv.append((u, v))
+            sample_pts.append(point)
+
+    # ---- raw values: image or preset (row-major, row 0 at the bottom) ------
+    if source == "image":
+        values = []
+        bitmap = Bitmap(str(img))          # noqa: F821
+        try:
+            iw, ih = bitmap.Width, bitmap.Height
+            for j in range(nv):
+                vertical_n = (j + 0.5) / nv
+                for i in range(nu):
+                    horizontal_n = (i + 0.5) / nu
+                    px = min(iw - 1, int(horizontal_n * iw))
+                    py = min(ih - 1, int((1.0 - vertical_n) * ih))
+                    c = bitmap.GetPixel(px, py)
+                    values.append((0.299 * c.R + 0.587 * c.G + 0.114 * c.B) / 255.0)
+        finally:
+            bitmap.Dispose()
+    elif source == "cells":
+        values = core.preset_cells(nu, nv, seed=seed)
+    elif source == "leaves":
+        values = core.preset_leaves(nu, nv, seed=seed)
+    else:
+        values = core.preset_branches(nu, nv, seed=seed)
 
     # Normalize gradient height against the world-Z extent of the trimmed face.
-    face_bbox = face.GetBoundingBox(True)
+    face_bbox = face_brep.GetBoundingBox(True)
     if not face_bbox.IsValid:
         raise ValueError("Could not compute the trimmed face bounding box.")
     min_z = face_bbox.Min.Z
@@ -150,7 +282,11 @@ if S is not None and img and NU and NV and int(NU) > 0 and int(NV) > 0:  # noqa:
         if valid_samples[index] and z_span > 0.0:
             heights[index] = (world_z[index] - min_z) / z_span
 
-    # ---- logic (same as the preview) ----------------------------------------
+    # ---- logic (same order as test_preview.py) ------------------------------
+    values = core.adjust_values(values, contrast, gamma, invert)
+    if blur > 0:
+        # Cells outside the trimmed face neither feed nor receive the blur.
+        values = core.blur_values_masked(values, nu, nv, blur, valid_samples)
     values = core.apply_gradient(values, heights, gradient, closed_at)
 
     attractors = []
@@ -159,35 +295,89 @@ if S is not None and img and NU and NV and int(NU) > 0 and int(NV) > 0:  # noqa:
             p = p.Location
         ok, pu, pv = face.ClosestPoint(p)
         if ok:
-            un = u_dom.NormalizedParameterAt(pu)
-            vn = v_dom.NormalizedParameterAt(pv)
-            if swap_axes:
-                attractors.append((vn * width, un * height))
-            else:
-                attractors.append((un * width, vn * height))
+            hn, vn = _param_to_grid(pu, pv)
+            attractors.append((hn * width, vn * height))
     if attractors:
         values = core.apply_attractors(values, positions, attractors,
-                                       att_strength, att_falloff)
+                                       att_strength, att_falloff * units_scale)
     values = core.clamp01(values)
     for index in range(len(values)):
         if not valid_samples[index]:
             values[index] = 0.0
 
     cell, r_min, r_max = core.hole_limits(
-        width, height, nu, nv, web * units_scale, thickness * units_scale)
+        width, height, nu, nv, web * units_scale, thickness * units_scale,
+        0.005 * units_scale)
     radii, achieved = core.scale_to_openness(values, face_area, openness,
-                                             r_min, r_max, area_mode)
+                                             r_min, r_max, area_mode,
+                                             shape=shape)
     achieved_openness = round(achieved * 100.0, 1)
-    info = ("Width: {:.3f} model units; height: {:.3f} model units; "
-            "area: {:.3f} model units^2. Unit note: web and thickness are "
-            "multiplied by units_scale={:.6g} (use 1000 for mm models).".format(
-                width, height, face_area, units_scale))
 
-    # ---- circles on the trimmed face, aligned with its local surface frame --
-    for (u, v), r in zip(sample_uv, radii):
-        if r > 0.0 and face.IsPointOnFace(u, v) != rg.PointFaceRelation.Exterior:
-            ok, frame = face.FrameAt(u, v)
-            if not ok:
-                frame = rg.Plane(face.PointAt(u, v), rg.Vector3d.ZAxis)
-            circles.append(rg.Circle(frame, r))
-            hole_count += 1
+    # ---- hole curves: local frame per sample (x along wall, y up the wall) --
+    for (u, v), point, r, ok_sample in zip(sample_uv, sample_pts, radii,
+                                           valid_samples):
+        if r <= 0.0 or not ok_sample:
+            continue
+        n_p = _outward_normal(u, v)
+        x_p = _unit(_cross(Z_UP, n_p))
+        if x_p is None:                      # horizontal spot: use the wall x
+            x_p = x_axis if x_axis is not None else _unit(h_dir)
+        y_p = _cross(n_p, x_p)
+        plane = rg.Plane(point, x_p, y_p)
+        if shape == "circle":
+            holes.append(rg.ArcCurve(rg.Circle(plane, r)))
+        else:
+            polyline = rg.Polyline()
+            corners = core.hole_polygon(0.0, 0.0, r, "hexagon")
+            for cx, cy in corners + [corners[0]]:
+                polyline.Add(plane.PointAt(cx, cy))
+            holes.append(rg.PolylineCurve(polyline))
+        hole_count += 1
+
+    # ---- sun: light patches on a floor at the face's lowest Z --------------
+    sun_note = "Sun: no sun_dir given."
+    has_sun = (sun_dir is not None and          # noqa: F821
+               _unit(sun_dir) is not None)      # noqa: F821
+    if has_sun and x_axis is None:
+        sun_note = "Sun: face is horizontal, no wall frame for projection."
+    elif has_sun:
+        sun = _unit(sun_dir)                    # noqa: F821
+        local_sun = (_dot(sun, x_axis), _dot(sun, into_room), sun.Z)
+        if local_sun[2] >= 0.0:
+            sun_note = ("Sun: sun_dir points up. It must point from the sun "
+                        "to the ground (Ladybug sun vectors do).")
+        elif local_sun[1] <= 0.0:
+            sun_note = ("Sun: sun is behind the wall (no light enters). If the "
+                        "sun should hit this facade, toggle flip_normal.")
+        else:
+            floor_origin = rg.Point3d(center_point.X, center_point.Y, min_z)
+            wall_pos, wall_r = [], []
+            for point, r, ok_sample in zip(sample_pts, radii, valid_samples):
+                if r <= 0.0 or not ok_sample:
+                    continue
+                d = _v(point.X - floor_origin.X, point.Y - floor_origin.Y, 0.0)
+                wall_pos.append((_dot(d, x_axis), point.Z - min_z))
+                wall_r.append(r)
+            patches = core.project_holes(wall_pos, wall_r, local_sun,
+                                         room_depth * units_scale, z_span)
+            for fx, fy, rx, ry in patches:
+                centre = _offset(floor_origin, x_axis, fx, into_room, fy)
+                plane = rg.Plane(centre, x_axis, into_room)
+                light.append(rg.Ellipse(plane, rx, ry).ToNurbsCurve())
+            sun_note = "Sun: {} light patches on the floor at Z={:.3f}.".format(
+                len(light), min_z)
+
+    skipped = sum(1 for ok_sample in valid_samples if not ok_sample)
+    planar_note = "" if face.IsPlanar() else (
+        " Face is curved: frame and sun use the face centre (approximate).")
+    info = ("Source: {}; shape: {}; holes: {}; samples outside the trim: {}.\n"
+            "Width: {:.3f} model units; height: {:.3f} model units; "
+            "area: {:.3f} model units^2. Hole radius {:.4g}-{:.4g}.\n"
+            "Unit note: web, thickness, att_falloff and room_depth are "
+            "multiplied by units_scale={:.6g} (use 1000 for mm models).\n"
+            "{}{}").format(
+                source, shape, hole_count, skipped, width, height, face_area,
+                r_min, r_max, units_scale, sun_note, planar_note)
+    if achieved < openness - 0.005:
+        info += ("\nTarget openness not reachable with this grid/web; "
+                 "use more cells or a smaller web.")

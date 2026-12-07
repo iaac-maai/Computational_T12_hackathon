@@ -171,6 +171,43 @@ def blur_values(values, nu, nv, radius=1):
     return out
 
 
+def blur_values_masked(values, nu, nv, radius=1, mask=None):
+    """Box blur like blur_values, but only over cells where mask is True.
+
+    Masked-out cells (e.g. outside a trimmed face) do not feed their
+    neighbours and come back as 0.0. mask=None blurs every cell.
+    """
+    if mask is None:
+        return blur_values(values, nu, nv, radius)
+    out = []
+    radius = max(0, int(radius))
+    for j in range(nv):
+        for i in range(nu):
+            if not mask[j * nu + i]:
+                out.append(0.0)
+                continue
+            total = 0.0
+            count = 0
+            first = None
+            same = True
+            for y in range(max(0, j - radius), min(nv, j + radius + 1)):
+                for x in range(max(0, i - radius), min(nu, i + radius + 1)):
+                    if not mask[y * nu + x]:
+                        continue
+                    value = values[y * nu + x]
+                    if first is None:
+                        first = value
+                    elif value != first:
+                        same = False
+                    total += value
+                    count += 1
+            if count and same:
+                out.append(first)
+            else:
+                out.append(total / count if count else 0.0)
+    return out
+
+
 def project_holes(positions, radii, sun_dir, wall_depth, floor_h):
     """Project wall holes onto the floor and return (x, y, rx, ry) ellipses.
 
