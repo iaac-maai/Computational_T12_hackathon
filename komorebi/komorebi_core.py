@@ -4,6 +4,200 @@ Plain Python (no numpy, no f-strings) so the same file can be imported
 in a Grasshopper Python component (Rhino 8: sys.path.append(folder)).
 """
 import math
+import random
+
+
+def preset_cells(nu, nv, n_seeds=40, seed=1):
+    """Return a seeded Voronoi cell pattern, bright at centres, dark at edges."""
+    if n_seeds < 2:
+        raise ValueError("n_seeds must be at least 2.")
+    rng = random.Random(seed)
+    seeds = [(rng.random(), rng.random()) for _ in range(n_seeds)]
+    values = []
+    for j in range(nv):
+        y = (j + 0.5) / float(nv)
+        for i in range(nu):
+            x = (i + 0.5) / float(nu)
+            nearest = float("inf")
+            second = float("inf")
+            for sx, sy in seeds:
+                distance = math.hypot(x - sx, y - sy)
+                if distance < nearest:
+                    second = nearest
+                    nearest = distance
+                elif distance < second:
+                    second = distance
+            ratio = nearest / second if second > 0.0 else 0.0
+            # The ratio is lowest at a seed and highest at cell boundaries;
+            # invert it so brightness is high in cell centres and dark at edges.
+            values.append(1.0 - ratio)
+    return values
+
+
+def preset_leaves(nu, nv, n_leaves=60, seed=1):
+    """Return seeded, softly blended random elliptical leaf shapes."""
+    rng = random.Random(seed)
+    leaves = []
+    for _ in range(n_leaves):
+        leaves.append((rng.random(), rng.random(),
+                       rng.uniform(0.035, 0.13), rng.uniform(0.015, 0.065),
+                       rng.uniform(0.0, 2.0 * math.pi)))
+    values = []
+    for j in range(nv):
+        y = (j + 0.5) / float(nv)
+        for i in range(nu):
+            x = (i + 0.5) / float(nu)
+            value = 0.0
+            for cx, cy, rx, ry, angle in leaves:
+                dx = x - cx
+                dy = y - cy
+                ca = math.cos(angle)
+                sa = math.sin(angle)
+                ex = (dx * ca + dy * sa) / rx
+                ey = (-dx * sa + dy * ca) / ry
+                blend = math.exp(-2.0 * (ex * ex + ey * ey))
+                if blend > value:
+                    value = blend
+            values.append(value)
+    return values
+
+
+def _branch_segments(x, y, angle, length, level, depth, rng, segments):
+    if level >= depth or length <= 0.0:
+        return
+    end_x = x + math.sin(angle) * length
+    end_y = y + math.cos(angle) * length
+    thickness = 0.035 * (0.78 ** level)
+    segments.append((x, y, end_x, end_y, thickness))
+    next_length = length * 0.72
+    spread = 0.52
+    _branch_segments(end_x, end_y, angle - spread + rng.uniform(-0.15, 0.15),
+                     next_length, level + 1, depth, rng, segments)
+    _branch_segments(end_x, end_y, angle + spread + rng.uniform(-0.15, 0.15),
+                     next_length, level + 1, depth, rng, segments)
+
+
+def _distance_to_segment(px, py, x1, y1, x2, y2):
+    dx = x2 - x1
+    dy = y2 - y1
+    length_squared = dx * dx + dy * dy
+    if length_squared <= 0.0:
+        return math.hypot(px - x1, py - y1)
+    t = ((px - x1) * dx + (py - y1) * dy) / length_squared
+    t = min(1.0, max(0.0, t))
+    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+
+def preset_branches(nu, nv, depth=6, seed=1):
+    """Return a seeded branching pattern growing upward from the grid bottom."""
+    rng = random.Random(seed)
+    segments = []
+    _branch_segments(0.5, 0.0, 0.0, 0.30, 0, int(depth), rng, segments)
+    values = []
+    for j in range(nv):
+        y = (j + 0.5) / float(nv)
+        for i in range(nu):
+            x = (i + 0.5) / float(nu)
+            value = 0.0
+            for x1, y1, x2, y2, thickness in segments:
+                distance = _distance_to_segment(x, y, x1, y1, x2, y2)
+                branch_value = math.exp(-distance / thickness)
+                if branch_value > value:
+                    value = branch_value
+            values.append(value)
+    return values
+
+
+def hole_polygon(cx, cy, r, shape="circle", rotation=0.0):
+    """Return a polygon approximation of a circular or hexagonal hole."""
+    if shape == "hexagon":
+        count = 6
+    elif shape == "circle":
+        count = 48
+    else:
+        raise ValueError("shape must be 'circle' or 'hexagon'.")
+    points = []
+    for i in range(count):
+        angle = rotation + 2.0 * math.pi * i / float(count)
+        points.append((cx + r * math.cos(angle), cy + r * math.sin(angle)))
+    return points
+
+
+def hole_area(radius, shape="circle"):
+    """Return the area of a circular or regular hexagonal hole."""
+    if shape == "hexagon":
+        return (3.0 * math.sqrt(3.0) / 2.0) * radius * radius
+    if shape == "circle":
+        return math.pi * radius * radius
+    raise ValueError("shape must be 'circle' or 'hexagon'.")
+
+
+def adjust_values(values, contrast=1.0, gamma=1.0, invert=False):
+    """Adjust flat 0..1 image values: contrast, gamma, optional inversion."""
+    out = []
+    for value in values:
+        value = (value - 0.5) * contrast + 0.5
+        value = min(1.0, max(0.0, value))
+        value = value ** gamma
+        if invert:
+            value = 1.0 - value
+        out.append(min(1.0, max(0.0, value)))
+    return out
+
+
+def blur_values(values, nu, nv, radius=1):
+    """Box blur a flat row-major grid, with row zero at the bottom."""
+    out = []
+    radius = max(0, int(radius))
+    for j in range(nv):
+        for i in range(nu):
+            total = 0.0
+            count = 0
+            first = None
+            same = True
+            for y in range(max(0, j - radius), min(nv, j + radius + 1)):
+                for x in range(max(0, i - radius), min(nu, i + radius + 1)):
+                    value = values[y * nu + x]
+                    if first is None:
+                        first = value
+                    elif value != first:
+                        same = False
+                    total += value
+                    count += 1
+            if count and same:
+                out.append(first)
+            else:
+                out.append(total / count if count else 0.0)
+    return out
+
+
+def project_holes(positions, radii, sun_dir, wall_depth, floor_h):
+    """Project wall holes onto the floor and return (x, y, rx, ry) ellipses.
+
+    Wall coordinates are (x, z) on y=0. sun_dir points from the sun into the
+    room, so valid directions have dy > 0 and dz < 0. floor_h is accepted as
+    part of the room parameters; the floor is z=0 as defined by this model.
+    """
+    dx, dy, dz = sun_dir
+    if dy <= 0.0 or dz >= 0.0:
+        raise ValueError("sun_dir must point into the room and down (dy > 0, dz < 0).")
+    if wall_depth < 0.0:
+        raise ValueError("wall_depth must be non-negative.")
+    projected = []
+    for position, radius in zip(positions, radii):
+        if radius <= 0.0:
+            continue
+        x, z = position
+        t = -float(z) / dz
+        floor_y = t * dy
+        if floor_y > wall_depth:
+            continue
+        floor_x = x + t * dx
+        # Axis-aligned radii of the projected circular patch's bounds.
+        rx = radius * math.sqrt(1.0 + (dx / dz) ** 2)
+        ry = radius * abs(dy / dz)
+        projected.append((floor_x, floor_y, rx, ry))
+    return projected
 
 
 def apply_gradient(values, heights, strength, closed_at="top"):
@@ -72,12 +266,12 @@ def _radii_for_scale(values, k, r_min, r_max, area_mode=False):
     return radii
 
 
-def _openness(radii, area):
-    return sum(math.pi * r * r for r in radii) / area
+def _openness(radii, area, shape="circle"):
+    return sum(hole_area(r, shape) for r in radii) / area
 
 
 def scale_to_openness(values, area, target, r_min, r_max,
-                      area_mode=False, iterations=60):
+                      area_mode=False, iterations=60, shape="circle"):
     """Find hole radii whose total area is `target` x the wall area.
 
     Binary-searches one scale factor k. Returns (radii, achieved_openness).
@@ -94,9 +288,9 @@ def scale_to_openness(values, area, target, r_min, r_max,
     for _ in range(iterations):
         mid = (lo + hi) / 2.0
         radii = _radii_for_scale(values, mid, r_min, r_max, area_mode)
-        if _openness(radii, area) < target:
+        if _openness(radii, area, shape) < target:
             lo = mid
         else:
             hi = mid
     radii = _radii_for_scale(values, hi, r_min, r_max, area_mode)
-    return radii, _openness(radii, area)
+    return radii, _openness(radii, area, shape)
