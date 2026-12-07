@@ -14,7 +14,7 @@ Library use (e.g. from a Hops endpoint):
     png = depth_pattern("leaves.jpg")
 
 CLI:
-    python ai_depth.py leaves.jpg [--no-invert] [--contrast 1.5] [--max-size 768]
+    python ai_depth.py leaves.jpg [--no-local] [--no-invert] [--contrast 1.5] [--max-size 768]
 """
 
 import os
@@ -49,17 +49,59 @@ def load_image(in_path, max_size=768):
     return img
 
 
+def _normalise01(d):
+    lo, hi = float(d.min()), float(d.max())
+    if hi - lo < 1e-6:
+        return np.zeros_like(d, dtype=np.float32)
+    return ((d - lo) / (hi - lo)).astype(np.float32)
+
+
 def estimate_depth(img):
     """Return a float array (H, W), 0..1, near = 1 (Depth Anything convention)."""
     result = get_pipeline()(img)
     depth = result["depth"]  # PIL image at input size
     if depth.size != img.size:
         depth = depth.resize(img.size, Image.BICUBIC)
-    d = np.asarray(depth, dtype=np.float32)
-    lo, hi = float(d.min()), float(d.max())
-    if hi - lo < 1e-6:
-        return np.zeros_like(d)
-    return (d - lo) / (hi - lo)
+    return _normalise01(np.asarray(depth, dtype=np.float32))
+
+
+_DEPTH_CACHE = {}  # (path, mtime, max_size) -> (img, depth01): avoids re-running the model
+
+
+def depth_for(in_path, max_size=768):
+    """Load the image and its depth map, reusing the last result for the same file."""
+    key = (os.path.abspath(in_path), os.path.getmtime(in_path), max_size)
+    if key not in _DEPTH_CACHE:
+        _DEPTH_CACHE.clear()  # keep only one image in memory
+        img = load_image(in_path, max_size)
+        _DEPTH_CACHE[key] = (img, estimate_depth(img))
+    return _DEPTH_CACHE[key]
+
+
+def local_depth(depth01, blur_frac=1 / 8):
+    """Remove the large-scale depth gradient: depth minus a strongly blurred copy.
+
+    Blur is Gaussian with radius = blur_frac * long side. Result re-normalised to 0..1,
+    so near/far is judged against the neighbourhood, not the whole photo.
+    """
+    sigma = max(1.0, blur_frac * max(depth01.shape))
+    return _normalise01(depth01 - gaussian_blur(depth01, sigma))
+
+
+def gaussian_blur(a, sigma):
+    """Separable Gaussian blur of a 2D float array (numpy only, reflect edges)."""
+    r = int(3 * sigma)
+    x = np.arange(-r, r + 1, dtype=np.float32)
+    k = np.exp(-0.5 * (x / sigma) ** 2)
+    k /= k.sum()
+    out = a.astype(np.float32)
+    for axis in (0, 1):
+        pad = [(0, 0), (0, 0)]
+        pad[axis] = (r, r)
+        padded = np.pad(out, pad, mode="symmetric" if r < out.shape[axis] else "edge")
+        windows = np.lib.stride_tricks.sliding_window_view(padded, 2 * r + 1, axis=axis)
+        out = windows @ k
+    return out
 
 
 def to_pattern(depth01, invert=True, contrast=1.0):
@@ -77,30 +119,37 @@ def default_out_path(in_path, suffix):
     return f"{base}_{suffix}.png"
 
 
-def depth_pattern(in_path, out_path=None, invert=True, contrast=1.0, max_size=768):
+def depth_pattern(in_path, out_path=None, invert=True, contrast=1.0, max_size=768,
+                  local=True):
     """Turn an image into a depth-based grayscale PNG. Returns the output path.
 
     invert=True: near = dark (small holes), far = bright (big holes).
+    local=True: remove the large-scale depth gradient (see local_depth).
     Default output: <name>_depth.png next to the input.
     """
-    img = load_image(in_path, max_size)
-    pattern = to_pattern(estimate_depth(img), invert=invert, contrast=contrast)
+    _, depth = depth_for(in_path, max_size)
+    if local:
+        depth = local_depth(depth)
+    pattern = to_pattern(depth, invert=invert, contrast=contrast)
     out_path = out_path or default_out_path(in_path, "depth")
     Image.fromarray(pattern, mode="L").save(out_path)
     return out_path
 
 
-def save_comparison(in_path, depth_path, out_path=None, max_size=768):
-    """Side by side: original | brightness (grayscale) | depth pattern."""
-    img = load_image(in_path, max_size)
-    gray = img.convert("L")
-    depth = Image.open(depth_path).convert("L").resize(img.size, Image.BICUBIC)
+def save_comparison(in_path, out_path=None, invert=True, contrast=1.0, max_size=768):
+    """Side by side: original | brightness | depth (raw) | depth (local)."""
+    img, depth = depth_for(in_path, max_size)
+    raw = to_pattern(depth, invert=invert, contrast=contrast)
+    loc = to_pattern(local_depth(depth), invert=invert, contrast=contrast)
 
-    panels = [("original", img), ("brightness", gray.convert("RGB")),
-              ("depth (AI)", depth.convert("RGB"))]
+    panels = [("original", img),
+              ("brightness", img.convert("L").convert("RGB")),
+              ("depth (AI)", Image.fromarray(raw, mode="L").convert("RGB")),
+              ("depth (AI, local)", Image.fromarray(loc, mode="L").convert("RGB"))]
     w, h = img.size
+    n = len(panels)
     gap, label_h = 12, 28
-    sheet = Image.new("RGB", (3 * w + 4 * gap, h + label_h + 2 * gap), "white")
+    sheet = Image.new("RGB", (n * w + (n + 1) * gap, h + label_h + 2 * gap), "white")
     draw = ImageDraw.Draw(sheet)
     font = ImageFont.load_default(size=20)
     for i, (label, panel) in enumerate(panels):
@@ -126,6 +175,10 @@ def main(argv=None):
     p.add_argument("-o", "--out", default=None, help="output PNG (default <name>_depth.png)")
     p.add_argument("--no-invert", action="store_true",
                    help="keep near = bright (near leaves get big holes)")
+    p.add_argument("--local", dest="local", action="store_true", default=True,
+                   help="remove the large-scale depth gradient (default)")
+    p.add_argument("--no-local", dest="local", action="store_false",
+                   help="use the raw depth map")
     p.add_argument("--contrast", type=float, default=1.0, help="contrast around mid-grey")
     p.add_argument("--max-size", type=int, default=768, help="long side limit in px")
     p.add_argument("--no-compare", action="store_true", help="skip the comparison PNG")
@@ -133,12 +186,15 @@ def main(argv=None):
 
     t0 = time.perf_counter()
     out = depth_pattern(args.image, args.out, invert=not args.no_invert,
-                        contrast=args.contrast, max_size=args.max_size)
+                        contrast=args.contrast, max_size=args.max_size,
+                        local=args.local)
     t1 = time.perf_counter()
     print(f"depth pattern: {out}")
     print(f"time: {t1 - t0:.1f} s (includes model load)")
     if not args.no_compare:
-        print(f"comparison:    {save_comparison(args.image, out, max_size=args.max_size)}")
+        cmp_path = save_comparison(args.image, invert=not args.no_invert,
+                                   contrast=args.contrast, max_size=args.max_size)
+        print(f"comparison:    {cmp_path}")
 
 
 if __name__ == "__main__":
