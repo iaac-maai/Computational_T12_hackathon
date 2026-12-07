@@ -1,2 +1,6 @@
 pillow>=13.0
 matplotlib>=3.11
+# AI depth step (komorebi/ai_depth.py). CPU-only torch wheels:
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch
+transformers

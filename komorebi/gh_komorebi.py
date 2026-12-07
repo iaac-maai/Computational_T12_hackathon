@@ -50,6 +50,14 @@ from System.Drawing import Bitmap
 import Rhino.Geometry as rg
 import komorebi_core as core
 
+# Inputs that were not created on the component count as empty (None).
+for _name in ["S", "source", "img", "seed", "NU", "NV", "contrast", "gamma",
+              "invert", "blur", "shape", "units_scale", "openness", "gradient",
+              "closed_at", "att_pts", "att_strength", "att_falloff", "web",
+              "thickness", "area_mode", "sun_dir", "room_depth", "flip_normal"]:
+    if _name not in globals():
+        globals()[_name] = None
+
 try:                         # pick up edits to the core without restarting Rhino
     import importlib
     importlib.reload(core)
