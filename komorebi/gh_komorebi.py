@@ -47,6 +47,9 @@ Inputs (name : type hint, access, default when empty)
                                             the highest floor below where it
                                             crosses the facade. Empty = one
                                             floor at the facade bottom)
+  context          : Brep/Mesh, list, empty (surrounding buildings; a hole
+                                            whose ray back to the sun hits
+                                            them is in shadow: no light)
 All metre inputs are multiplied by units_scale.
 Outputs: holes, radii, achieved_openness, hole_count, light, screen, info
   holes  : hole curves on the face itself (not moved by screen_offset)
@@ -74,6 +77,7 @@ from System.Drawing import Bitmap
 
 import Rhino
 import Rhino.Geometry as rg
+import Rhino.Geometry.Intersect as rgi
 from System.Collections.Generic import List
 import komorebi_core as core
 
@@ -83,7 +87,7 @@ for _name in ["S", "source", "img", "seed", "NU", "NV", "contrast", "gamma",
               "closed_at", "att_pts", "att_strength", "att_falloff", "web",
               "thickness", "area_mode", "sun_dir", "room_depth", "flip_normal",
               "room_width", "screen_offset", "screen_thickness",
-              "build_screen", "windows", "floor_levels"]:
+              "build_screen", "windows", "floor_levels", "context"]:
     if _name not in globals():
         globals()[_name] = None
 
@@ -487,6 +491,31 @@ if S is not None and NU > 0 and NV > 0:    # noqa: F821
 
             # Light starts at the offset screen plane, not the wall itself.
             screen_y = -offset_m * math.sqrt(normal.X ** 2 + normal.Y ** 2)
+
+            # Context (surrounding buildings): one joined mesh, built once.
+            t_context = time.perf_counter()
+            context_mesh, bad_context = None, 0
+            for geo in (context or []):            # noqa: F821
+                if geo is None:
+                    continue
+                if isinstance(geo, rg.Extrusion) or isinstance(geo, rg.Surface):
+                    geo = geo.ToBrep()
+                if isinstance(geo, rg.Mesh):
+                    parts = [geo]
+                elif isinstance(geo, rg.Brep):
+                    parts = rg.Mesh.CreateFromBrep(
+                        geo, rg.MeshingParameters.FastRenderMesh) or []
+                else:
+                    bad_context += 1
+                    continue
+                for part in parts:
+                    if context_mesh is None:
+                        context_mesh = rg.Mesh()
+                    context_mesh.Append(part)
+            min_hit = 0.05 * units_scale
+            shadowed = 0
+            back_to_sun = _neg(sun)
+
             wall_pos, wall_r = [], []
             for (u, v), point, r, ok_sample in zip(sample_uv, sample_pts, radii,
                                                    valid_samples):
@@ -494,8 +523,24 @@ if S is not None and NU > 0 and NV > 0:    # noqa: F821
                     continue
                 if offset_m != 0.0:
                     point = _offset(point, _outward_normal(u, v), offset_m)
+                if context_mesh is not None:
+                    # Trace back towards the sun; a hit means the hole is in
+                    # the shadow of the context and lets no light in.
+                    hit = rgi.Intersection.MeshRay(
+                        context_mesh, rg.Ray3d(point, back_to_sun))
+                    if 0.0 <= hit <= min_hit:
+                        # Too close (e.g. own facade in context): look on.
+                        start = _offset(point, back_to_sun, min_hit)
+                        hit = rgi.Intersection.MeshRay(
+                            context_mesh, rg.Ray3d(start, back_to_sun))
+                        if hit >= 0.0:
+                            hit += min_hit
+                    if hit > min_hit:
+                        shadowed += 1
+                        continue
                 wall_pos.append((_wall_x(point) - left_x, point.Z - min_z))
                 wall_r.append(r)
+            context_s = time.perf_counter() - t_context
             # Windows: closed planar curves on the facade -> wall (x, z).
             window_polys, bad_windows = [], 0
             for curve in (windows or []):          # noqa: F821
@@ -547,6 +592,14 @@ if S is not None and NU > 0 and NV > 0:    # noqa: F821
                              "planar).".format(bad_windows))
                 if not window_polys:
                     sun_note += " No valid windows: light is not masked."
+            if context_mesh is not None:
+                sun_note += (" Context: {} holes in shadow (mesh {} faces, "
+                             "{:.2f} s).".format(shadowed,
+                                                 context_mesh.Faces.Count,
+                                                 context_s))
+            if bad_context:
+                sun_note += (" {} context item(s) skipped (not a Brep or "
+                             "Mesh).".format(bad_context))
 
     skipped = sum(1 for ok_sample in valid_samples if not ok_sample)
     planar_note = "" if face.IsPlanar() else (
