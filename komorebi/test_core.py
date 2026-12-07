@@ -2,7 +2,7 @@
 import random
 
 from komorebi_core import (adjust_values, blur_values, blur_values_masked,
-                           project_holes,
+                           project_holes, point_in_polygon,
                            scale_to_openness, preset_cells, preset_leaves,
                            preset_branches, hole_area, hole_polygon)
 
@@ -71,6 +71,66 @@ assert len(offset_patches) == 1
 assert abs(offset_patches[0][1] - 1.2) < 1e-12
 assert project_holes([(2.0, 1.5)], [0.1], (0.0, 1.0, -1.0), 5.0, 3.0,
                      screen_y=0.0) == patches
+
+# point_in_polygon: square, closed or open, and a concave L shape.
+square = [(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (0.0, 1.0)]
+assert point_in_polygon(1.0, 0.5, square)
+assert point_in_polygon(1.0, 0.5, square + [square[0]])
+assert not point_in_polygon(2.5, 0.5, square)
+assert not point_in_polygon(1.0, -0.1, square)
+assert not point_in_polygon(1.0, 0.5, square[:2])        # not a polygon
+ell = [(0, 0), (2, 0), (2, 1), (1, 1), (1, 2), (0, 2)]
+assert point_in_polygon(0.5, 1.5, ell)
+assert not point_in_polygon(1.5, 1.5, ell)               # the notch
+
+# windows: the ray must cross the facade (y=0) inside a window.
+window = [(1.0, 1.0), (3.0, 1.0), (3.0, 2.0), (1.0, 2.0)]
+win_pos = [(2.0, 1.5), (0.5, 1.5), (2.0, 2.5)]
+win_r = [0.05, 0.05, 0.05]
+down45 = (0.0, 1.0, -1.0)
+# Screen on the wall: the hole itself must be in the window.
+on_wall = project_holes(win_pos, win_r, down45, 5.0, 3.0, windows=[window])
+assert [(round(p[0], 9), round(p[1], 9)) for p in on_wall] == [(2.0, 1.5)]
+assert len(project_holes(win_pos, win_r, down45, 5.0, 3.0)) == 3   # None: old
+assert project_holes(win_pos, win_r, down45, 5.0, 3.0, windows=[]) == []
+# Screen 0.6 in front: rays drop 0.6 before the facade, so the hole at z=2.5
+# hits the facade at z=1.9 (inside) and the one at z=1.5 at z=0.9 (outside).
+offset_win = project_holes(win_pos, win_r, down45, 5.0, 3.0, screen_y=-0.6,
+                           windows=[window])
+assert [(round(p[0], 9), round(p[1], 9)) for p in offset_win] == [(2.0, 1.9)]
+# Two windows: a hole behind either one lets light in.
+window_b = [(0.0, 1.0), (0.8, 1.0), (0.8, 2.0), (0.0, 2.0)]
+assert len(project_holes(win_pos, win_r, down45, 5.0, 3.0,
+                         windows=[window, window_b])) == 2
+
+# floor_levels: a ray through a window at z=4.5 lands on the floor at z=3.
+upper_window = [(1.0, 4.0), (3.0, 4.0), (3.0, 5.0), (1.0, 5.0)]
+ground_window = [(1.0, 1.0), (3.0, 1.0), (3.0, 2.0), (1.0, 2.0)]
+storey_pos = [(2.0, 4.5), (2.0, 1.5)]
+storey_r = [0.1, 0.1]
+storeys = project_holes(storey_pos, storey_r, down45, 5.0, 3.0,
+                        windows=[upper_window, ground_window],
+                        floor_levels=[0.0, 3.0, 6.0])
+assert len(storeys) == 2
+fx, fy, rx, ry, level = storeys[0]
+assert level == 3.0 and abs(fx - 2.0) < 1e-12 and abs(fy - 1.5) < 1e-12
+assert storeys[1][4] == 0.0 and abs(storeys[1][1] - 1.5) < 1e-12
+# Order of the levels does not matter; without windows the facade hit is used.
+assert project_holes(storey_pos, storey_r, down45, 5.0, 3.0,
+                     floor_levels=[6.0, 0.0, 3.0]) == storeys
+# room_depth applies per floor (y 1.5 + ry 0.1 > 1.55 on both floors).
+assert project_holes(storey_pos, storey_r, down45, 1.55, 3.0,
+                     floor_levels=[0.0, 3.0, 6.0]) == []
+# No level below the facade hit: dropped.
+assert project_holes([(2.0, 0.5)], [0.1], down45, 5.0, 3.0,
+                     floor_levels=[1.0, 3.0]) == []
+# With a screen offset the facade hit (not the hole) picks the floor:
+# hole at z=3.2, screen 0.4 in front -> hit at z=2.8 -> ground floor.
+offset_storey = project_holes([(2.0, 3.2)], [0.1], down45, 5.0, 3.0,
+                              screen_y=-0.4, floor_levels=[0.0, 3.0])
+assert offset_storey[0][4] == 0.0 and abs(offset_storey[0][1] - 2.8) < 1e-12
+# Without floor_levels: old 4-tuples on z=0.
+assert len(project_holes(storey_pos, storey_r, down45, 5.0, 3.0)[0]) == 4
 
 random.seed(17)
 values = [0.2 + random.random() * 0.8 for _ in range(1000)]

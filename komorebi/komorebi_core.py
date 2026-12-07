@@ -208,8 +208,28 @@ def blur_values_masked(values, nu, nv, radius=1, mask=None):
     return out
 
 
+def point_in_polygon(x, z, poly):
+    """True if (x, z) is inside the polygon [(x, z), ...] (even-odd rule).
+
+    The polygon may be open or closed (last point equal to the first).
+    """
+    inside = False
+    count = len(poly)
+    if count < 3:
+        return False
+    x1, z1 = poly[-1]
+    for x2, z2 in poly:
+        if (z1 > z) != (z2 > z):
+            cross_x = x1 + (z - z1) * (x2 - x1) / (z2 - z1)
+            if x < cross_x:
+                inside = not inside
+        x1, z1 = x2, z2
+    return inside
+
+
 def project_holes(positions, radii, sun_dir, wall_depth, floor_h,
-                  room_width=None, screen_y=0.0):
+                  room_width=None, screen_y=0.0, windows=None,
+                  floor_levels=None):
     """Project wall holes onto the floor and return (x, y, rx, ry) ellipses.
 
     Wall coordinates are (x, z) on y=0. sun_dir points from the sun into the
@@ -222,6 +242,15 @@ def project_holes(positions, radii, sun_dir, wall_depth, floor_h,
     screen_y: y of the hole plane. Negative = a screen standing outside the
     wall (e.g. -0.3 for a screen 0.3 m in front of the facade). Patches that
     would land at y < 0 hit the ground outside the room and are dropped.
+    windows: if given, a list of polygons [(x, z), ...] in wall coordinates.
+    The ray from each hole centre must cross the facade plane (y=0) inside a
+    window, otherwise the facade blocks it and the patch is dropped.
+    None = no facade masking.
+    floor_levels: if given, floor heights in wall coordinates (e.g.
+    [0, 3, 6, 9]). A ray that crosses the facade at height z_hit lands on
+    the highest level <= z_hit (dropped if there is none), and each patch is
+    returned as (x, y, rx, ry, level). wall_depth and room_width apply per
+    floor. None = one floor at z=0 and 4-tuples (old behaviour).
     """
     dx, dy, dz = sun_dir
     if dy <= 0.0 or dz >= 0.0:
@@ -235,7 +264,21 @@ def project_holes(positions, radii, sun_dir, wall_depth, floor_h,
         if radius <= 0.0:
             continue
         x, z = position
-        t = -float(z) / dz
+        level = 0.0
+        if windows is not None or floor_levels is not None:
+            # Where the ray from the hole crosses the facade plane y=0.
+            s = -float(screen_y) / dy
+            hit_x = x + s * dx
+            hit_z = z + s * dz
+            if windows is not None and not any(
+                    point_in_polygon(hit_x, hit_z, window) for window in windows):
+                continue
+            if floor_levels is not None:
+                below = [lv for lv in floor_levels if lv <= hit_z]
+                if not below:
+                    continue
+                level = float(max(below))
+        t = (level - float(z)) / dz
         floor_y = screen_y + t * dy
         floor_x = x + t * dx
         # Axis-aligned radii of the projected circular patch's bounds.
@@ -246,7 +289,10 @@ def project_holes(positions, radii, sun_dir, wall_depth, floor_h,
         if room_width is not None and (floor_x - rx < 0.0 or
                                        floor_x + rx > room_width):
             continue
-        projected.append((floor_x, floor_y, rx, ry))
+        if floor_levels is not None:
+            projected.append((floor_x, floor_y, rx, ry, level))
+        else:
+            projected.append((floor_x, floor_y, rx, ry))
     return projected
 
 

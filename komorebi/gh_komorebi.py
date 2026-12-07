@@ -38,6 +38,15 @@ Inputs (name : type hint, access, default when empty)
                                             extruded outward)
   build_screen     : bool,  item, False    (True builds the 3D screen; keep
                                             False while designing, it is slow)
+  windows          : Curve, list, empty    (closed planar curves on the
+                                            facade; light enters only where
+                                            its ray crosses the facade inside
+                                            a window. Empty = no masking)
+  floor_levels     : float, list, empty    (metres above the facade bottom,
+                                            e.g. 0, 3, 6, 9; a ray lands on
+                                            the highest floor below where it
+                                            crosses the facade. Empty = one
+                                            floor at the facade bottom)
 All metre inputs are multiplied by units_scale.
 Outputs: holes, radii, achieved_openness, hole_count, light, screen, info
   holes  : hole curves on the face itself (not moved by screen_offset)
@@ -74,7 +83,7 @@ for _name in ["S", "source", "img", "seed", "NU", "NV", "contrast", "gamma",
               "closed_at", "att_pts", "att_strength", "att_falloff", "web",
               "thickness", "area_mode", "sun_dir", "room_depth", "flip_normal",
               "room_width", "screen_offset", "screen_thickness",
-              "build_screen"]:
+              "build_screen", "windows", "floor_levels"]:
     if _name not in globals():
         globals()[_name] = None
 
@@ -487,16 +496,57 @@ if S is not None and NU > 0 and NV > 0:    # noqa: F821
                     point = _offset(point, _outward_normal(u, v), offset_m)
                 wall_pos.append((_wall_x(point) - left_x, point.Z - min_z))
                 wall_r.append(r)
+            # Windows: closed planar curves on the facade -> wall (x, z).
+            window_polys, bad_windows = [], 0
+            for curve in (windows or []):          # noqa: F821
+                if curve is None or not curve.IsClosed or not curve.IsPlanar(tol):
+                    bad_windows += 1
+                    continue
+                ok, polyline = curve.TryGetPolyline()
+                if ok:
+                    pts = list(polyline)
+                else:
+                    pts = [curve.PointAt(t) for t in curve.DivideByCount(64, True)]
+                window_polys.append([(_wall_x(p) - left_x, p.Z - min_z)
+                                     for p in pts])
+            # Floor heights above the facade bottom (min_z), in metres.
+            levels = [float(lv) * units_scale for lv in (floor_levels or [])
+                      if lv is not None]                       # noqa: F821
             patches = core.project_holes(wall_pos, wall_r, local_sun,
                                          room_depth * units_scale, z_span,
-                                         room_width=room_w, screen_y=screen_y)
-            for fx, fy, rx, ry in patches:
+                                         room_width=room_w, screen_y=screen_y,
+                                         windows=window_polys or None,
+                                         floor_levels=levels or None)
+            for patch in patches:
+                fx, fy, rx, ry = patch[:4]
+                level = patch[4] if len(patch) > 4 else 0.0
                 centre = _offset(floor_origin, x_axis, fx, into_room, fy)
+                if level:
+                    centre = _offset(centre, Z_UP, level)
                 plane = rg.Plane(centre, x_axis, into_room)
                 light.append(rg.Ellipse(plane, rx, ry).ToNurbsCurve())
-            sun_note = ("Sun: {} light patches on the floor at Z={:.3f} "
-                        "(room width {:.3f}, from screen offset {:.4g}).").format(
-                len(light), min_z, room_w, offset_m)
+            if levels:
+                per_floor = {}
+                for patch in patches:
+                    per_floor[patch[4]] = per_floor.get(patch[4], 0) + 1
+                floors_text = ", ".join(
+                    "Z={:.3f}: {}".format(min_z + lv, per_floor.get(lv, 0))
+                    for lv in sorted(set(levels)))
+                sun_note = ("Sun: {} light patches on {} floors ({}) "
+                            "(room width {:.3f}, from screen offset {:.4g})."
+                            ).format(len(light), len(set(levels)), floors_text,
+                                     room_w, offset_m)
+            else:
+                sun_note = ("Sun: {} light patches on the floor at Z={:.3f} "
+                            "(room width {:.3f}, from screen offset {:.4g})."
+                            ).format(len(light), min_z, room_w, offset_m)
+            if window_polys:
+                sun_note += " Masked by {} window(s).".format(len(window_polys))
+            if bad_windows:
+                sun_note += (" {} window curve(s) skipped (not closed and "
+                             "planar).".format(bad_windows))
+                if not window_polys:
+                    sun_note += " No valid windows: light is not masked."
 
     skipped = sum(1 for ok_sample in valid_samples if not ok_sample)
     planar_note = "" if face.IsPlanar() else (
