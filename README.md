@@ -9,7 +9,13 @@ structure, and the tool turns it into a **perforated 3D facade screen** in one o
 into the building, floor by floor, on a real Barcelona street with the
 surrounding buildings and trees.
 
-CDSAI hackathon final, IAAC MaAI 2026-27. Team: Bars Babila, Karthik.
+
+The AI reads near and far in the photo: near leaves and waves stay solid, far
+sky and light become holes. The goal is a fast, visual way to tune a screen
+between view, privacy and sun in seconds, at the early design stage, before
+any slow simulation.
+
+CDSAI hackathon final, IAAC MaAI 2026-27. Team: Bars Babila, Karthikeyan Saravanan.
 
 ## Pipeline
 
@@ -56,12 +62,16 @@ sun throws them deep into the room.
 
 ## The four material systems
 
-| Material | Pattern (holes) | Relief (depth) | System | Thickness | Typical settings |
-|---|---|---|---|---|---|
-| **steel** | yes | no (flat) | one perforated sheet | 3 mm | Columns 66, Rows 96, openness 0.25 |
-| **aluminium** | yes | yes | one perforated sheet, pressed into relief | 3 mm | 66 × 96, openness 0.28, relief 0–0.8 m, smooth 6 |
-| **ceramic** | yes (square) | yes (stepped) | separate terracotta tiles with 12 mm joints | 60 mm | 33 × 48, openness 0.35, relief 0–0.6 m, smooth 4 |
-| **wood** | no | yes | vertical timber slats with gaps | 100 mm fins | Columns 38 (= slats), Rows 96, openness 0.42, relief 0–0.8 m |
+The same photo gives four different screens. Steel uses the pattern only,
+wood the depth only, aluminium and ceramic both.
+
+| Material | Pattern (holes) | Relief (depth) | System | Thickness | Light on the floor | Typical settings |
+|---|---|---|---|---|---|---|
+| **steel** | yes | no (flat) | one perforated sheet | 3 mm | round dots | Columns 66, Rows 96, openness 0.25 |
+| **aluminium** | yes | yes | one perforated sheet, pressed into relief | 3 mm | round dots | 66 × 96, openness 0.28, relief 0–0.8 m, smooth 6 |
+| **ceramic** | yes (square) | yes (stepped) | separate terracotta tiles with 12 mm joints | 60 mm | square tiles of light | 33 × 48, openness 0.35, relief 0–0.6 m, smooth 4 |
+| **wood** | no | yes | vertical timber slats with gaps | 100 mm fins | stripes | Columns 38 (= slats), Rows 96, openness 0.42, relief 0–0.8 m |
+
 
 `info` reports the openness reached, the approximate weight (kg, kg/m²) and,
 with a sun vector, the number of light patches and the sunlit floor area.
@@ -91,6 +101,99 @@ python -m venv .venv
 
 Rhino 8 with Grasshopper, the Python 3 script component and Ladybug Tools
 (for the sun vector) are needed.
+
+The AI depth model runs on the CPU in the repo's `.venv`, separately from
+Rhino, and its result is cached next to each photo.
+
+## User guide
+
+### Quick start
+
+1. Open `street.3dm` in Rhino 8, run `Grasshopper`, open `komorebi/komorebi.gh`.
+2. In the **Photo** group, set `img` to your photo's path and `source` = `photo`.
+   The component runs `ai_depth.py` in the repo's `.venv` and saves
+   `<photo>_depth.png` next to the photo (first time 10–60 s, then reused).
+3. Choose a **material**, set **Columns / Rows / openness**, the **relief**
+   sliders and the **sun** date (see below).
+4. Turn **build_screen** on to build the 3D screen (0.2–3 s).
+5. Saved settings per material: *Solution → Restore State* (`steel`,
+   `aluminium`, `ceramic`, `wood`).
+
+### How it works
+
+The tool runs six steps inside one component. AI is used in step 2 only;
+steps 3 to 6 are our own geometry code.
+
+1. **Photo.** Load a phone photo or any image.
+2. **AI depth.** Depth Anything V2 reads near and far, not brightness.
+   Brightness alone confuses dark sky with dark leaves.
+3. **Pattern and relief.** Far areas become holes until the screen reaches the
+   open fraction you set. Depth shapes the relief: near comes out.
+4. **Material.** Sheet, tiles or slats (see the four material systems).
+5. **Screen in context.** The screen is placed on the glass facade of the real
+   Barcelona street in Rhino.
+6. **Sun and light.** Each opening is projected along the sun onto every floor
+   as a light patch, using Ladybug and the EPW file.
+
+When you move a slider, everything updates in 0.2 to 3 seconds.
+
+### The settings that matter
+
+Every other input has a sensible default, and each material keeps its own preset.
+
+| Setting | Input | What it changes |
+|---|---|---|
+| Open fraction | `openness` (0.30) | Share of the screen that is open; holes are added until it is reached |
+| Relief depth | `relief_max` (0.4) | How far the relief comes out. AI depth is relative (near/far, not metres), so this sets the real depth |
+| Material | `material` | One of four systems, each with its own logic, thickness, weight and preset |
+| Sun date | `sun_dir` | Sun-to-ground vector from Ladybug's *SunPath*: set month, day and hour (e.g. 6 / 21 / 13) and connect its sun vector to `sun_dir` |
+
+### Reading the results
+
+| Output | How to read it |
+|---|---|
+| `holes` | The openings as curves |
+| `achieved_openness` | Share of the screen that is open, in % |
+| `light` | Light patches: openings projected along the sun onto each floor, in their true shape |
+| `screen` | The 3D screen on the facade |
+| `colour` | Colour of the chosen material (for a Custom Preview) |
+| `info` | Openness reached, approximate weight and, with a sun vector, light patch count and sunlit floor area |
+
+Compare 21 June and 21 December at 13:00: in June the high sun keeps the light
+close to the facade; in December the low sun reaches deep into the room. For a
+physical check of the light patches, use Rhino's *Rendered* mode with the sun.
+
+### Tips for choosing a photo
+
+Pick a view with clear near and far: the depth difference becomes the holes and
+the relief. With the same settings, only the photo changes the result.
+
+- **Tree canopy:** leaves and gaps give scattered, irregular openings.
+- **Sea waves:** wave crests give long, flowing bands in the relief.
+- **Local vs plain depth:** the component uses *local* AI depth, which keeps
+  more leaf detail. For plain depth, run
+  `.venv\Scripts\python.exe komorebi\ai_depth.py photo.jpg --no-local`
+  and load the result with `source` = `image`.
+
+### Optional: User Object
+
+The component is also available as a **User Object** in the *KOMOREBI* tab.
+Its script is a short loader that reads `gh_komorebi.py` from the folder of the
+`.gh` file, or from `KOMOREBI_HOME`:
+
+```python
+import os
+KOMOREBI_HOME = r"C:\Users\barsb\grasshopper\Computational_T12_hackathon\komorebi"
+_doc = ghenv.Component.OnPingDocument()
+_folder = os.path.dirname(_doc.FilePath) if _doc and _doc.FilePath else ""
+_path = os.path.join(_folder, "gh_komorebi.py")
+if not os.path.isfile(_path):
+    _path = os.path.join(KOMOREBI_HOME, "gh_komorebi.py")
+exec(open(_path, encoding="utf-8").read())
+```
+
+Change `KOMOREBI_HOME` (in the loader and at the top of `gh_komorebi.py`) to
+your own clone.
 
 ## Use
 
@@ -156,9 +259,8 @@ Advanced inputs that the code still accepts if you add them: `seed`, `gamma`,
 `flip_normal`, `screen_thickness`, `windows` (window curves for a punched
 facade; empty = full glass).
 
-**Outputs:** `holes` (hole outlines on the screen), `achieved_openness` (%),
-`light` (light patches on the floors, in the true shape of each opening),
-`screen` (mesh), `colour` (material colour for a Custom Preview), `info`.
+**Outputs:** `holes`, `achieved_openness`, `light`, `screen`, `colour`, `info`
+(see *Reading the results* in the User guide).
 
 ## Method notes and limits
 
@@ -181,6 +283,7 @@ annual daylight with Honeybee.
 
 ## Licences and credits
 
+- **KOMOREBI code:** MIT licence (see `LICENSE`).
 - **Depth Anything V2 Small** (`depth-anything/Depth-Anything-V2-Small-hf`):
   Apache-2.0 per its model card. The Base/Large/Giant models are CC-BY-NC-4.0,
   so do not switch to them without checking.
