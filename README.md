@@ -56,9 +56,14 @@ sun throws them deep into the room.
 
 ![Leaves pattern on a facade](komorebi/facade_leaves_front.png)
 
-<!-- To add when the views are ready (save them in komorebi/images/):
-     four materials side by side (street view), section with sunlight,
-     Grasshopper canvas with the KOMOREBI component, AI-assisted renders. -->
+**4 · Four materials, one photo** (Barcelona street near Bogatell,
+*AI-assisted visualization* from our Rhino views). Top: steel, wood.
+Bottom: ceramic, aluminium.
+
+![Steel, wood, ceramic and aluminium screens on the same facade](komorebi/images/four_materials_street.png)
+
+<!-- Still to add (save in komorebi/images/): section with sunlight,
+     Grasshopper canvas with the KOMOREBI component. -->
 
 ## The four material systems
 
