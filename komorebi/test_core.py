@@ -216,4 +216,11 @@ ph = project_holes([(2.0, 1.5), (2.0, 1.5)], [0.1, 0.1], (0.0, 1.0, -1.0),
 assert abs(ph[0][1] - 1.2) < 1e-12 and abs(ph[1][1] - 1.0) < 1e-12
 sm = relief_from_values([0.0, 0.2, 0.4, 0.6, 0.8, 1.0], 6, 1, smooth=1)
 assert min(sm) < 0.2 and max(sm) > 0.8 and all(0.0 < v < 1.0 for v in sm)  # soft stretch
+from komorebi_core import patch_outline
+pi = project_holes([(2.0, 1.5)], [0.1], (0.0, 1.0, -1.0), 5.0, 3.0,
+                   return_index=True)
+assert pi[0][-1] == 0 and len(pi[0]) == 5
+# sun at 45 deg straight in: a point 0.1 higher lands 0.1 deeper.
+ol = patch_outline(0.0, 1.0, [(0.0, 0.1), (0.2, 0.0)], (0.0, 1.0, -1.0))
+assert abs(ol[0][1] - 1.1) < 1e-12 and abs(ol[1][0] - 0.2) < 1e-12
 print("Materials, relief and mesh helpers OK.")

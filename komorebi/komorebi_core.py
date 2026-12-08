@@ -237,7 +237,7 @@ def point_in_polygon(x, z, poly):
 
 def project_holes(positions, radii, sun_dir, wall_depth, floor_h,
                   room_width=None, screen_y=0.0, windows=None,
-                  floor_levels=None):
+                  floor_levels=None, return_index=False):
     """Project wall holes onto the floor and return (x, y, rx, ry) ellipses.
 
     Wall coordinates are (x, z) on y=0. sun_dir points from the sun into the
@@ -260,6 +260,7 @@ def project_holes(positions, radii, sun_dir, wall_depth, floor_h,
     the highest level <= z_hit (dropped if there is none), and each patch is
     returned as (x, y, rx, ry, level). wall_depth and room_width apply per
     floor. None = one floor at z=0 and 4-tuples (old behaviour).
+    return_index: if True, each tuple ends with the index of its hole.
     """
     dx, dy, dz = sun_dir
     if dy <= 0.0 or dz >= 0.0:
@@ -300,11 +301,25 @@ def project_holes(positions, radii, sun_dir, wall_depth, floor_h,
         if room_width is not None and (floor_x - rx < 0.0 or
                                        floor_x + rx > room_width):
             continue
+        item = (floor_x, floor_y, rx, ry)
         if floor_levels is not None:
-            projected.append((floor_x, floor_y, rx, ry, level))
-        else:
-            projected.append((floor_x, floor_y, rx, ry))
+            item += (level,)
+        if return_index:
+            item += (index,)
+        projected.append(item)
     return projected
+
+
+def patch_outline(cx, cy, offsets, sun_dir):
+    """Floor outline of a non-round opening (square hole, slat gap).
+
+    offsets: the opening outline as (dx, dz) around its centre on the wall.
+    A point dz higher on the wall travels further along the sun before it
+    reaches the floor, so (dx, dz) lands at
+    (dx - dz*sx/sz, -dz*sy/sz) from the patch centre (cx, cy).
+    """
+    sx, sy, sz = sun_dir
+    return [(cx + dx - dz * sx / sz, cy - dz * sy / sz) for dx, dz in offsets]
 
 
 def apply_gradient(values, heights, strength, closed_at="top"):

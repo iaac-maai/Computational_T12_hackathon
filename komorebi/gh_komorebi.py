@@ -367,12 +367,19 @@ if S is not None and NU > 0 and NV > 0:                            # noqa: F821
         bitmap = Bitmap(img_path)
         try:
             iw, ih = bitmap.Width, bitmap.Height
+            # Centre-crop the photo to the facade proportions (no stretching).
+            facade_ratio = width / height
+            if float(iw) / ih > facade_ratio:
+                cw_img, ch_img = ih * facade_ratio, float(ih)
+            else:
+                cw_img, ch_img = float(iw), iw / facade_ratio
+            x0, y0 = 0.5 * (iw - cw_img), 0.5 * (ih - ch_img)
             for j in range(nv):
                 vn = (j + 0.5) / nv
                 for i in range(nu):
                     hn = (i + 0.5) / nu
-                    px = min(iw - 1, int(hn * iw))
-                    py = min(ih - 1, int((1.0 - vn) * ih))
+                    px = min(iw - 1, int(x0 + hn * cw_img))
+                    py = min(ih - 1, int(y0 + (1.0 - vn) * ch_img))
                     col = bitmap.GetPixel(px, py)
                     raw.append((0.299 * col.R + 0.587 * col.G + 0.114 * col.B) / 255.0)
         finally:
@@ -428,7 +435,8 @@ if S is not None and NU > 0 and NV > 0:                            # noqa: F821
 
     system = preset["system"]
     joint = preset["joint"] * units_scale
-    light_holes = []          # (x, z, d, r) in wall coordinates
+    light_holes = []          # (x, z, d, r, outline) in wall coordinates;
+    #                           outline = (dx, dz) offsets, None = round
     weight_kg = 0.0
 
     if system == "slats":
@@ -445,8 +453,10 @@ if S is not None and NU > 0 and NV > 0:                            # noqa: F821
                     if valid[k1] and valid[k2]:
                         x = (i + 1) * cw
                         z = (j + 0.5) * ch
+                        hw, hh = 0.5 * gap, 0.5 * ch
                         light_holes.append((x, z, 0.5 * (depths[k1] + depths[k2]),
-                                            r_light))
+                                            r_light, [(-hw, -hh), (hw, -hh),
+                                                      (hw, hh), (-hw, hh)]))
         weight_kg = core.screen_weight(preset, face_area, achieved,
                                        slat_area=nu * height * fin_w)
     else:
@@ -463,12 +473,18 @@ if S is not None and NU > 0 and NV > 0:                            # noqa: F821
         for k, r in enumerate(radii):
             if r > 0.0 and valid[k]:
                 x, z = positions[k]
-                light_holes.append((x, z, depths[k], r))
+                if shape == "circle":
+                    outline = [(r * math.cos(a), r * math.sin(a)) for a in
+                               [2.0 * math.pi * q / 16.0 for q in range(16)]]
+                else:
+                    outline = [(px, pz) for px, pz in
+                               core.hole_polygon(0.0, 0.0, r, shape)]
+                light_holes.append((x, z, depths[k], r, outline))
         weight_kg = core.screen_weight(preset, face_area, achieved)
     achieved_openness = round(achieved * 100.0, 1)
 
     # ---- hole outlines on the screen --------------------------------------
-    for x, z, d, r in ([] if system == "slats" else light_holes):
+    for x, z, d, r, _o in ([] if system == "slats" else light_holes):
         _, inner = core.cell_rings(0.5 * cw, 0.5 * ch, r, shape)
         pl = rg.Polyline()
         for ix, iz in inner + [inner[0]]:
@@ -667,8 +683,8 @@ if S is not None and NU > 0 and NV > 0:                            # noqa: F821
             shadowed = 0
             back_to_sun = _neg(sun)
 
-            wall_pos, wall_r, wall_y = [], [], []
-            for x, z, d, r in light_holes:
+            wall_pos, wall_r, wall_y, wall_o = [], [], [], []
+            for x, z, d, r, outline in light_holes:
                 point = _world(x, z, base + d)
                 if context_mesh is not None:
                     hit = rgi.Intersection.MeshRay(context_mesh,
@@ -683,6 +699,7 @@ if S is not None and NU > 0 and NV > 0:                            # noqa: F821
                         shadowed += 1
                         continue
                 wall_pos.append((x, z))
+                wall_o.append(outline)
                 wall_r.append(r)
                 wall_y.append(-(base + d))
             context_s = time.perf_counter() - t_context
@@ -703,14 +720,30 @@ if S is not None and NU > 0 and NV > 0:                            # noqa: F821
                                          room_depth * units_scale, height,
                                          room_width=room_w, screen_y=wall_y,
                                          windows=window_polys or None,
-                                         floor_levels=levels or None)
+                                         floor_levels=levels or None,
+                                         return_index=True)
+            lit_area = 0.0
             for patch in patches:
                 fx, fy, rx, ry = patch[:4]
-                level = patch[4] if len(patch) > 4 else 0.0
+                level = patch[4] if len(patch) > 5 else 0.0
+                outline = wall_o[patch[-1]]
                 centre = _offset(origin, x_axis, fx, into_room, fy)
                 centre = _offset(centre, Z_UP, level)
-                light.append(rg.Ellipse(rg.Plane(centre, x_axis, into_room),
-                                        rx, ry).ToNurbsCurve())
+                if outline is None:
+                    lit_area += math.pi * rx * ry
+                    light.append(rg.Ellipse(rg.Plane(centre, x_axis, into_room),
+                                            rx, ry).ToNurbsCurve())
+                else:
+                    pl = rg.Polyline()
+                    poly = core.patch_outline(fx, fy, outline, local_sun)
+                    lit_area += abs(sum(poly[q][0] * poly[q - 1][1] -
+                                        poly[q - 1][0] * poly[q][1]
+                                        for q in range(len(poly)))) / 2.0
+                    for px, py in poly:
+                        pt = _offset(origin, x_axis, px, into_room, py)
+                        pl.Add(_offset(pt, Z_UP, level))
+                    pl.Add(pl[0])
+                    light.append(rg.PolylineCurve(pl))
             if levels:
                 per_floor = {}
                 for patch in patches:
@@ -725,6 +758,11 @@ if S is not None and NU > 0 and NV > 0:                            # noqa: F821
                     len(light), min_z)
             sun_note += " Room width {:.2f}, depth {:.2f}.".format(
                 room_w, room_depth * units_scale)
+            floor_area = room_w * room_depth * units_scale * max(1, len(set(levels)))
+            if floor_area > 0.0:
+                sun_note += (" Sunlit floor: {:.1f} m2 = {:.1f} % of the floor area "
+                             "(patches may overlap).").format(
+                                 lit_area, 100.0 * lit_area / floor_area)
             if window_polys:
                 sun_note += " Masked by {} window(s).".format(len(window_polys))
             if bad_windows:
