@@ -104,6 +104,11 @@ import Rhino.Geometry as rg
 import Rhino.Geometry.Intersect as rgi
 import komorebi_core as core
 
+_INPUTS = set()
+for _p in ghenv.Component.Params.Input:                    # noqa: F821
+    _INPUTS.add(_p.NickName)
+    _INPUTS.add(_p.Name)
+
 for _name in ["S", "material", "source", "img", "seed", "NU", "NV",
               "contrast", "gamma", "invert", "blur", "shape", "units_scale",
               "openness", "gradient", "closed_at", "att_pts", "att_strength",
@@ -113,8 +118,15 @@ for _name in ["S", "material", "source", "img", "seed", "NU", "NV",
               "room_depth", "flip_normal", "room_width", "screen_offset",
               "screen_thickness", "build_screen", "windows", "floor_levels",
               "context", "edge_fade"]:
-    if _name not in globals():
+    # Variables keep their value between runs, so anything that is not an
+    # input of this component is reset here (otherwise an old value sticks).
+    if _name not in _INPUTS:
         globals()[_name] = None
+
+# Friendlier input names (Facade / Columns / Rows) work too.
+for _new, _old in (("Facade", "S"), ("Columns", "NU"), ("Rows", "NV")):
+    if _new in _INPUTS:
+        globals()[_old] = globals().get(_new)
 
 try:
     import importlib
@@ -250,10 +262,14 @@ if S is not None and NU > 0 and NV > 0:                            # noqa: F821
             if not os.path.isfile(venv_py):
                 raise ValueError("Python venv not found: " + venv_py)
             t_ai = time.perf_counter()
+            # Rhino's own Python settings must not leak into the venv
+            # (they make numpy fail to import), so pass a clean environment.
+            clean_env = dict((k, v) for k, v in os.environ.items()
+                             if not k.upper().startswith("PYTHON"))
             run = subprocess.run([venv_py, os.path.join(core_folder, "ai_depth.py"),
                                   img_path, "-o", depth_png],
                                  cwd=core_folder, capture_output=True, text=True,
-                                 timeout=600)
+                                 timeout=600, env=clean_env)
             if run.returncode != 0 or not os.path.isfile(depth_png):
                 raise ValueError("ai_depth.py failed:\n" + (run.stderr or "")[-800:])
             depth_note = "AI depth: made {} in {:.0f} s.".format(

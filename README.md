@@ -1,77 +1,170 @@
-# Computational_T12_hackathon
+# KOMOREBI: from a photo to a sunlit facade screen
 
-## AI depth step (`komorebi/ai_depth.py`)
+*Komorebi (木漏れ日): Japanese for sunlight filtering through the leaves of trees.*
 
-Monocular depth estimation turns a photo into a pattern based on its 3D structure
-instead of its brightness: near leaves -> dark -> small holes (solid),
-far gaps / sky -> bright -> big holes (open).
+KOMOREBI is a Grasshopper tool for Rhino 8. You take a photo, for example of a
+tree while walking or lying on the beach. An AI depth model reads its 3D
+structure, and the tool turns it into a **perforated 3D facade screen** in one of
+**four material systems**. It then shows the **sunlight** that the screen lets
+into the building, floor by floor, on a real Barcelona street with the
+surrounding buildings and trees.
 
-- **Model:** [`depth-anything/Depth-Anything-V2-Small-hf`](https://huggingface.co/depth-anything/Depth-Anything-V2-Small-hf)
-  (24.8M params), run on CPU through `transformers.pipeline("depth-estimation")`.
-- **Licence:** Apache-2.0, according to the Hugging Face model card. Only the
-  Small model is Apache-2.0. The Base/Large/Giant Depth Anything V2 models are
-  CC-BY-NC-4.0 (non-commercial), so don't switch to those without checking.
-- **Offline:** the first run downloads the weights (~100 MB) into the Hugging Face
-  cache (`%USERPROFILE%\.cache\huggingface`). After that it runs offline. Set
-  `HF_HUB_OFFLINE=1` to stop it from checking online.
+CDSAI hackathon final, IAAC MaAI 2026-27. Team: Bars Babila, Karthik.
 
-Install (CPU torch is set in requirements.txt):
+## Pipeline
 
-    .venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+photo ──► AI depth (Depth Anything V2 Small) ──► grey depth map
+      ──► pattern   (holes: open fraction exactly on target)
+      ──► relief    (depth of the photo becomes depth of the screen)
+      ──► material system (sheet / tiles / slats)
+      ──► 3D screen in front of a glass facade
+      ──► sun (Ladybug, Barcelona EPW) + context shading
+      ──► light patches on every floor + "sunlit floor %"
+```
 
-Run:
+## The four material systems
 
-    cd komorebi
-    ..\.venv\Scripts\python.exe ai_depth.py leaves.jpg              # -> leaves_depth.png + leaves_compare.png
-    ..\.venv\Scripts\python.exe ai_depth.py leaves.jpg --contrast 1.5
-    ..\.venv\Scripts\python.exe ai_depth.py leaves.jpg --no-invert   # near = big holes
+| Material | Pattern (holes) | Relief (depth) | System | Thickness | Typical settings |
+|---|---|---|---|---|---|
+| **steel** | yes | no (flat) | one perforated sheet | 3 mm | Columns 66, Rows 96, openness 0.25 |
+| **aluminium** | yes | yes | one perforated sheet, pressed into relief | 3 mm | 66 × 96, openness 0.28, relief 0–0.8 m, smooth 6 |
+| **ceramic** | yes (square) | yes (stepped) | separate terracotta tiles with 12 mm joints | 60 mm | 33 × 48, openness 0.35, relief 0–0.6 m, smooth 4 |
+| **wood** | no | yes | vertical timber slats with gaps | 100 mm fins | Columns 38 (= slats), Rows 96, openness 0.42, relief 0–0.8 m |
 
-From code (e.g. a Hops endpoint): `from ai_depth import depth_pattern; depth_pattern("leaves.jpg")`.
+`info` reports the openness reached, the approximate weight (kg, kg/m²) and,
+with a sun vector, the number of light patches and the sunlit floor area.
 
-## Grasshopper component (`komorebi/gh_komorebi.py`)
+## Folder `komorebi/`
 
-A Rhino 8 GH Python 3 component. Paste `gh_komorebi.py` into the component and
-save the `.gh` file in the same folder as `komorebi_core.py` (all logic lives
-there; tests: `python test_core.py`).
+| File | What it is |
+|---|---|
+| `komorebi_core.py` | All geometry logic in plain Python (no Rhino): patterns, openness, relief, materials, sun projection |
+| `test_core.py` | Tests for the core: `..\.venv\Scripts\python.exe test_core.py` |
+| `gh_komorebi.py` | The Grasshopper component script (Rhino geometry, mesh building, sun, context) |
+| `ai_depth.py` | Photo → depth map with Depth Anything V2 Small |
+| `komorebi.gh` | Grasshopper definition with the KOMOREBI component, sliders and previews |
+| `street.3dm` | Barcelona street model near IAAC (OSM via Raven) with the glass curtain-wall building |
+| `komorebi.3dm` | Small test wall |
+| `tree1.jpg`, `leaves.jpg` | Example photos (our own) |
 
-Inputs (type hint, access, default when empty). Every value in metres is
-multiplied by `units_scale` (1 for metre models, 1000 for millimetre models).
+The Barcelona EPW weather file is **not** in the repo (see Licences). Download
+`ESP_CT_Barcelona.081800_TMYx` from climate.onebuilding.org into `komorebi/`.
 
-| Input | Type | Access | Default | Notes |
-|---|---|---|---|---|
-| `S` | Brep | item | required | BrepFace or one-face Brep |
-| `source` | str | item | `"image"` | `image` / `cells` / `leaves` / `branches` |
-| `img` | str | item | none | full image path (needed for `image`, e.g. `leaves_depth.png`) |
-| `seed` | int | item | 1 | preset random seed |
-| `NU` / `NV` | int | item | 40 / 20 | columns along the wall / rows, bottom to top |
-| `contrast` / `gamma` | float | item | 1.0 / 1.0 | |
-| `invert` | bool | item | False | |
-| `blur` | int | item | 0 | box blur radius in grid cells |
-| `shape` | str | item | `"circle"` | `circle` / `hexagon` |
-| `units_scale` | float | item | 1.0 | |
-| `openness` | float | item | 0.30 | target open fraction, 0-1 |
-| `gradient` | float | item | 0.0 | 0 = off, 1 = closed edge fully shut |
-| `closed_at` | str | item | `"top"` | `top` / `bottom` |
-| `att_pts` | Point3d | list | empty | attractors, e.g. window centres |
-| `att_strength` | float | item | 0.6 | |
-| `att_falloff` | float | item | 0.8 m | |
-| `web` | float | item | 0.010 m | metal between holes |
-| `thickness` | float | item | 0.003 m | sheet thickness, sets the min hole diameter |
-| `area_mode` | bool | item | False | True: hole area follows brightness |
-| `sun_dir` | Vector3d | item | none | sun -> ground, e.g. a Ladybug sun vector |
-| `room_depth` | float | item | 5.0 m | light beyond it is dropped |
-| `room_width` | float | item | wall width | light whose centre is outside 0..room_width (from the wall's left edge, seen from outside) is dropped: the side walls block it |
-| `flip_normal` | bool | item | False | True if the face normal points into the room |
-| `screen_offset` | float | item | 0.0 m | moves the 3D screen along the outward normal (e.g. 0.3 in front of a facade); light is projected from this plane |
-| `screen_thickness` | float | item | 0.02 m | 3D screen thickness, extruded outward |
-| `build_screen` | bool | item | False | True builds the 3D `screen`; keep False while designing (it is slow) |
-| `windows` | Curve | list | empty | closed planar curves on the facade; light enters only where its ray (from the screen hole along `sun_dir`) crosses the facade inside a window. Empty = no masking |
-| `floor_levels` | float | list | empty | floor heights in metres above the facade bottom (e.g. 0, 3, 6, 9); a ray lands on the highest floor below where it crosses the facade, `room_depth`/`room_width` apply per floor. Empty = one floor at the facade bottom |
-| `context` | Brep or Mesh | list | empty | surrounding buildings (like Ladybug `context`), joined into one mesh; a hole whose ray back towards the sun hits them (more than 0.05 m away) is in shadow and sends no light. `info` gives the count |
+## Install
 
-Outputs: `holes` (hole curves on the face, not moved by `screen_offset`),
-`radii`, `achieved_openness` (%), `hole_count`, `light` (ellipses on the floor
-at the face's lowest Z, or on each floor of `floor_levels`), `screen` (one closed perforated solid, only when
-`build_screen` is True; planar faces only, curved faces are skipped and `info`
-says so), `info` (summary, including
-the screen build time).
+```
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+Rhino 8 with Grasshopper, the Python 3 script component and Ladybug Tools
+(for the sun vector) are needed.
+
+## Use
+
+1. Open `street.3dm` in Rhino 8, run `Grasshopper`, open `komorebi/komorebi.gh`.
+2. Set the photo path in the **Photo** group and `source` = `photo`.
+   The component runs `ai_depth.py` in the repo's `.venv` and saves
+   `<photo>_depth.png` next to the photo (first time 10–60 s, then reused).
+3. Choose a **material**, set **Columns / Rows / openness**, the **relief**
+   sliders and the **sun** date (Ladybug).
+4. Turn **build_screen** on to build the 3D screen (0.2–3 s).
+5. Saved settings per material: *Solution → Restore State* (`steel`,
+   `aluminium`, `ceramic`, `wood`).
+
+The component is also available as a **User Object** in the *KOMOREBI* tab.
+Its script is a short loader that reads `gh_komorebi.py` from the folder of the
+`.gh` file, or from `KOMOREBI_HOME`:
+
+```python
+import os
+KOMOREBI_HOME = r"C:\Users\barsb\grasshopper\Computational_T12_hackathon\komorebi"
+_doc = ghenv.Component.OnPingDocument()
+_folder = os.path.dirname(_doc.FilePath) if _doc and _doc.FilePath else ""
+_path = os.path.join(_folder, "gh_komorebi.py")
+if not os.path.isfile(_path):
+    _path = os.path.join(KOMOREBI_HOME, "gh_komorebi.py")
+exec(open(_path, encoding="utf-8").read())
+```
+
+Change `KOMOREBI_HOME` (in the loader and at the top of `gh_komorebi.py`) to
+your own clone.
+
+## Component inputs
+
+Empty inputs use the default. Lengths are in metres (× `units_scale`).
+
+| Group | Input | Default | Notes |
+|---|---|---|---|
+| Photo | `source` | `image` | `photo` (AI depth made automatically), `image` (a ready grey image), or presets `cells` / `leaves` / `branches` |
+| | `img` | – | full path of the photo or image; it is centre-cropped to the facade proportions |
+| Placement | `Facade` (or `S`) | required | one planar, vertical face |
+| | `screen_offset` | 0.4 | base plane of the screen in front of the glass; the relief goes further out |
+| | `edge_fade` | 1.0 | the relief eases to flat within this distance of the screen edges (0 = off) |
+| Pattern | `Columns` / `Rows` (or `NU` / `NV`) | 40 / 20 | grid; for wood, Columns = number of slats |
+| | `openness` | 0.30 | target open fraction (reached exactly for sheets and tiles) |
+| | `contrast` | 1.0 | image contrast |
+| | `shape` | `circle` | `circle` / `hexagon` (ceramic is always square) |
+| Material | `material` | `aluminium` | `steel` / `aluminium` / `ceramic` / `wood` |
+| Relief | `relief` | `image` | `image` (from the depth map), `wave`, `none` (steel is always flat) |
+| | `relief_min` / `relief_max` | 0.0 / 0.4 | depth range out from the base plane |
+| | `relief_smooth` | 2 | blur in grid cells; the result is stretched back to the full range |
+| | `sky_cut` | 0.9 | image values at or above it stay flat (bright sky); 1.0 = off |
+| | `relief_invert` | True | True: dark = near = out (as in `ai_depth.py` maps) |
+| | `wave_length` / `wave_angle` | 4.0 / 0 | for `relief` = `wave` |
+| Sun & context | `sun_dir` | – | sun → ground vector (Ladybug SunPath) |
+| | `floor_levels` | – | floor heights above the facade bottom (list access), e.g. 0, 3 … 21 |
+| | `room_depth` | 5.0 | light patches deeper than this are dropped |
+| | `context` | – | buildings and trees (list access, type hint GeometryBase); items behind the facade or more than 60 m away are ignored |
+| | `build_screen` | False | True builds the 3D screen mesh |
+
+Advanced inputs that the code still accepts if you add them: `seed`, `gamma`,
+`invert`, `blur`, `units_scale`, `gradient`, `closed_at`, `att_pts`,
+`att_strength`, `att_falloff`, `web`, `thickness`, `area_mode`, `room_width`,
+`flip_normal`, `screen_thickness`, `windows` (window curves for a punched
+facade; empty = full glass).
+
+**Outputs:** `holes` (hole outlines on the screen), `achieved_openness` (%),
+`light` (light patches on the floors, in the true shape of each opening),
+`screen` (mesh), `colour` (material colour for a Custom Preview), `info`.
+
+## Method notes and limits
+
+- **AI depth is relative.** It gives near/far, not metres; the designer sets the
+  relief depth (`relief_max`).
+- **Light patches** are the openings projected along the sun onto each floor.
+  They are geometry, not a daylight simulation (no daylight factor, glare or
+  heat gain). Deep elements (100 mm slats, 60 mm tiles) partly block oblique
+  sun, which the projection ignores, so wood and ceramic are slightly
+  optimistic. Rhino's *Rendered* mode with the sun gives the physical check.
+- **Sunlit floor %** adds up the patch areas; patches can overlap, so it is
+  approximate.
+- **Weight** is solid area × thickness × density, a rough figure.
+- One planar facade at a time; no panelisation or substructure yet.
+
+**Future work:** split into four components (Photo→Depth, Pattern, Screen,
+Sunlight); optimise openness and relief for a target sunlit % in June and
+December; round the relief to a few standard depths for a parts list;
+annual daylight with Honeybee.
+
+## Licences and credits
+
+- **Depth Anything V2 Small** (`depth-anything/Depth-Anything-V2-Small-hf`):
+  Apache-2.0 per its model card. The Base/Large/Giant models are CC-BY-NC-4.0,
+  so do not switch to them without checking.
+- **Map data:** © OpenStreetMap contributors, ODbL. The street model was made
+  from OSM data with Raven.
+- **Ladybug Tools** (sun path, EPW import): AGPL-3.0.
+- **Weather:** Barcelona TMYx EPW from climate.onebuilding.org, linked only,
+  not redistributed.
+- Photos `tree1.jpg` and `leaves.jpg` are our own.
+
+## AI use statement
+
+- **Claude (Anthropic) / Claude Code:** code writing, debugging and
+  documentation, reviewed and tested by the team.
+- **Raven (Rhino):** building the street model.
+- **Depth Anything V2 Small:** depth estimation inside the tool.
+- Renders marked *AI-assisted visualization* were made with an image AI from
+  our Rhino views; all other images are model output.
