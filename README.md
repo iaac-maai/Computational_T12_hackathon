@@ -23,6 +23,37 @@ photo ──► AI depth (Depth Anything V2 Small) ──► grey depth map
       ──► light patches on every floor + "sunlit floor %"
 ```
 
+## Images
+
+**1 · Photo → AI depth.** Brightness alone mixes leaves and sky. Depth Anything
+separates near leaves (dark) from far gaps and sky (bright); the *local* version
+keeps the leaf detail and removes the large near-to-far gradient.
+
+![Original, brightness, AI depth, AI depth local](komorebi/tree1_compare.png)
+
+**2 · Sunlight inside: June vs December** (Barcelona, 21st, 13:00, test wall).
+The high June sun keeps the light patches close to the facade; the low December
+sun throws them deep into the room.
+
+<table>
+  <tr>
+    <td><img src="komorebi/june_inside.png" alt="21 June 13:00"></td>
+    <td><img src="komorebi/december_inside.png" alt="21 December 13:00"></td>
+  </tr>
+  <tr>
+    <td align="center">21 June, 13:00</td>
+    <td align="center">21 December, 13:00</td>
+  </tr>
+</table>
+
+**3 · Pattern on the facade** (early test with `leaves.jpg`).
+
+![Leaves pattern on a facade](komorebi/facade_leaves_front.png)
+
+<!-- To add when the views are ready (save them in komorebi/images/):
+     four materials side by side (street view), section with sunlight,
+     Grasshopper canvas with the KOMOREBI component, AI-assisted renders. -->
+
 ## The four material systems
 
 | Material | Pattern (holes) | Relief (depth) | System | Thickness | Typical settings |
