@@ -7,6 +7,7 @@ __pycache__/
 *.3dmbak
 *.rhl
 *.3dmbak
-komorebi_backup.ghkomorebi/komorebi_backup*.gh
+komorebi/komorebi_backup*.gh
+komorebi/street.3dm.rhl
 komorebi/tree2*
 komorebi/Waves*
