@@ -83,7 +83,7 @@ import subprocess
 
 # Folder with komorebi_core.py / ai_depth.py: next to the .gh file, or the
 # repo folder below (so the component also works as a User Object in any file).
-KOMOREBI_HOME = r"C:\Users\barsb\grasshopper\Computational_T12_hackathon\komorebi"
+KOMOREBI_HOME = globals().get("_KOMOREBI_DIR") or r"C:\Users\barsb\grasshopper\Computational_T12_hackathon\komorebi"
 gh_path = ghenv.Component.OnPingDocument().FilePath  # noqa: F821 (GH global)
 core_folder = os.path.dirname(gh_path) if gh_path else ""
 if not os.path.isfile(os.path.join(core_folder, "komorebi_core.py")):
