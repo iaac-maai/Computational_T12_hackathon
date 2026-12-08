@@ -5,3 +5,6 @@ __pycache__/
 *.epw
 *.rhl
 *.3dmbak
+*.rhl
+*.3dmbak
+komorebi_backup.gh

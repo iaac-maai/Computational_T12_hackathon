@@ -158,3 +158,62 @@ print("Random-grid openness: target {:.3f}, achieved {:.3f}.".format(
 print("Seeded presets are repeatable and in range.")
 print("Hexagon openness: target 0.100, achieved {:.3f}.".format(hex_achieved))
 print("All core assertions passed.")
+
+# ---- materials, relief and meshing helpers ----
+from komorebi_core import (material_preset, relief_from_values, wave_values,
+                           depths_from_relief, corner_depths, cell_rings,
+                           bilinear, screen_weight)
+import math as _m
+
+assert material_preset("Aluminum")["name"] == "aluminium"
+assert material_preset("wood")["pattern"] is False
+assert material_preset("steel")["relief"] is False
+try:
+    material_preset("glass")
+except ValueError:
+    pass
+else:
+    raise AssertionError("Unknown material must be rejected.")
+
+assert abs(hole_area(0.1, "square") - 0.04) < 1e-12
+assert len(hole_polygon(0.0, 0.0, 0.1, "square")) == 4
+
+# relief: dark = near = out; sky (>= sky_cut) stays flat.
+rel = relief_from_values([0.0, 0.5, 0.95], 3, 1, smooth=0, sky_cut=0.9)
+assert rel == [1.0, 0.5, 0.0]
+rel_n = relief_from_values([0.0, 0.5], 2, 1, smooth=0, invert=False)
+assert rel_n == [0.0, 0.5]
+assert all(abs(a - b) < 1e-12 for a, b in zip(depths_from_relief([0.0, 0.5, 1.0], 0.1, 0.5), [0.1, 0.3, 0.5]))
+wv = wave_values([(0.0, 0.0), (1.0, 0.0)], 4.0)
+assert abs(wv[0] - 0.5) < 1e-12 and abs(wv[1] - 1.0) < 1e-12
+
+# corner depths: 2 x 1 cells with depths 0 and 1.
+cd = corner_depths([0.0, 1.0], 2, 1)
+assert cd == [0.0, 0.5, 1.0, 0.0, 0.5, 1.0]
+
+# cell rings: 16 points, corners included, neighbours share edge points.
+outer, inner = cell_rings(0.5, 0.25, 0.1)
+assert len(outer) == 16 and len(inner) == 16
+assert (-0.5, -0.25) in outer and (0.5, 0.25) in outer
+right = sorted(p[1] for p in outer if abs(p[0] - 0.5) < 1e-12)
+left = sorted(p[1] for p in outer if abs(p[0] + 0.5) < 1e-12)
+assert right == left
+assert all(abs(_m.hypot(x, z) - 0.1) < 1e-9 for x, z in inner)
+angles = [_m.atan2(z, x) % (2 * _m.pi) for x, z in outer]
+steps = [(angles[(i + 1) % 16] - angles[i]) % (2 * _m.pi) for i in range(16)]
+assert all(0 < s < _m.pi for s in steps)          # counter-clockwise
+_, sq = cell_rings(0.5, 0.5, 0.2, "square")
+assert max(abs(x) for x, z in sq) <= 0.2 + 1e-9
+assert cell_rings(0.5, 0.5, 0.0)[1] is None
+
+assert abs(bilinear(0.5, 0.5, 0.0, 1.0, 1.0, 2.0) - 1.0) < 1e-12
+w = screen_weight(material_preset("steel"), 10.0, 0.3)
+assert abs(w - 10.0 * 0.7 * 0.003 * 7850.0) < 1e-9
+
+# per-hole screen_y (3D relief): each hole uses its own plane.
+ph = project_holes([(2.0, 1.5), (2.0, 1.5)], [0.1, 0.1], (0.0, 1.0, -1.0),
+                   5.0, 3.0, screen_y=[-0.3, -0.5])
+assert abs(ph[0][1] - 1.2) < 1e-12 and abs(ph[1][1] - 1.0) < 1e-12
+sm = relief_from_values([0.0, 0.2, 0.4, 0.6, 0.8, 1.0], 6, 1, smooth=1)
+assert min(sm) < 0.2 and max(sm) > 0.8 and all(0.0 < v < 1.0 for v in sm)  # soft stretch
+print("Materials, relief and mesh helpers OK.")

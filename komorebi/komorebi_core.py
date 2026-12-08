@@ -110,12 +110,15 @@ def preset_branches(nu, nv, depth=6, seed=1):
 
 def hole_polygon(cx, cy, r, shape="circle", rotation=0.0):
     """Return a polygon approximation of a circular or hexagonal hole."""
+    if shape == "square":
+        return [(cx - r, cy - r), (cx + r, cy - r), (cx + r, cy + r),
+                (cx - r, cy + r)]
     if shape == "hexagon":
         count = 6
     elif shape == "circle":
         count = 48
     else:
-        raise ValueError("shape must be 'circle' or 'hexagon'.")
+        raise ValueError("shape must be 'circle', 'hexagon' or 'square'.")
     points = []
     for i in range(count):
         angle = rotation + 2.0 * math.pi * i / float(count)
@@ -124,12 +127,17 @@ def hole_polygon(cx, cy, r, shape="circle", rotation=0.0):
 
 
 def hole_area(radius, shape="circle"):
-    """Return the area of a circular or regular hexagonal hole."""
+    """Return the area of a circular, regular hexagonal or square hole.
+
+    For a square, radius is half the side.
+    """
+    if shape == "square":
+        return 4.0 * radius * radius
     if shape == "hexagon":
         return (3.0 * math.sqrt(3.0) / 2.0) * radius * radius
     if shape == "circle":
         return math.pi * radius * radius
-    raise ValueError("shape must be 'circle' or 'hexagon'.")
+    raise ValueError("shape must be 'circle', 'hexagon' or 'square'.")
 
 
 def adjust_values(values, contrast=1.0, gamma=1.0, invert=False):
@@ -239,7 +247,8 @@ def project_holes(positions, radii, sun_dir, wall_depth, floor_h,
     room_width: if given, patches with any part outside 0..room_width
     (x - rx < 0 or x + rx > room_width) are dropped (the side walls of the
     room block them). Patches reaching past wall_depth (y + ry) are dropped.
-    screen_y: y of the hole plane. Negative = a screen standing outside the
+    screen_y: y of the hole plane (a number, or one number per hole for a
+    3D relief screen). Negative = a screen standing outside the
     wall (e.g. -0.3 for a screen 0.3 m in front of the facade). Patches that
     would land at y < 0 hit the ground outside the room and are dropped.
     windows: if given, a list of polygons [(x, z), ...] in wall coordinates.
@@ -259,15 +268,17 @@ def project_holes(positions, radii, sun_dir, wall_depth, floor_h,
         raise ValueError("wall_depth must be non-negative.")
     if room_width is not None and room_width < 0.0:
         raise ValueError("room_width must be non-negative.")
+    per_hole_y = isinstance(screen_y, (list, tuple))
     projected = []
-    for position, radius in zip(positions, radii):
+    for index, (position, radius) in enumerate(zip(positions, radii)):
         if radius <= 0.0:
             continue
+        sy = float(screen_y[index]) if per_hole_y else float(screen_y)
         x, z = position
         level = 0.0
         if windows is not None or floor_levels is not None:
             # Where the ray from the hole crosses the facade plane y=0.
-            s = -float(screen_y) / dy
+            s = -sy / dy
             hit_x = x + s * dx
             hit_z = z + s * dz
             if windows is not None and not any(
@@ -279,7 +290,7 @@ def project_holes(positions, radii, sun_dir, wall_depth, floor_h,
                     continue
                 level = float(max(below))
         t = (level - float(z)) / dz
-        floor_y = screen_y + t * dy
+        floor_y = sy + t * dy
         floor_x = x + t * dx
         # Axis-aligned radii of the projected circular patch's bounds.
         rx = radius * math.sqrt(1.0 + (dx / dz) ** 2)
@@ -390,3 +401,174 @@ def scale_to_openness(values, area, target, r_min, r_max,
             hi = mid
     radii = _radii_for_scale(values, hi, r_min, r_max, area_mode)
     return radii, _openness(radii, area, shape)
+
+
+# ---------------------------------------------------------------------------
+# Materials, 3D relief and screen meshing helpers (plain math, no Rhino)
+# ---------------------------------------------------------------------------
+
+# Each material is a facade system with its own logic.
+#   pattern: has holes          relief: has depth (moves in and out)
+#   system : "sheet" (one continuous perforated sheet), "tiles" (separate
+#            modules with joints), "slats" (vertical fins with gaps)
+# Sizes in metres, density in kg/m3, colour as RGB.
+MATERIALS = {
+    "steel": {"pattern": True, "relief": False, "system": "sheet",
+              "shape": None, "thickness": 0.003, "web": 0.010,
+              "min_hole": 0.003, "joint": 0.0, "density": 7850.0,
+              "colour": (72, 74, 78)},
+    "aluminium": {"pattern": True, "relief": True, "system": "sheet",
+                  "shape": None, "thickness": 0.003, "web": 0.010,
+                  "min_hole": 0.003, "joint": 0.0, "density": 2700.0,
+                  "colour": (198, 202, 207)},
+    "ceramic": {"pattern": True, "relief": True, "system": "tiles",
+                "shape": "square", "thickness": 0.06, "web": 0.03,
+                "min_hole": 0.03, "joint": 0.012, "density": 1900.0,
+                "colour": (186, 98, 62)},
+    "wood": {"pattern": False, "relief": True, "system": "slats",
+             "shape": None, "thickness": 0.10, "web": 0.0,
+             "min_hole": 0.0, "joint": 0.0, "density": 500.0,
+             "colour": (168, 120, 78)},
+}
+
+
+def material_preset(name):
+    """Return a copy of the preset for a material name (case-insensitive)."""
+    key = str(name).strip().lower()
+    if key == "aluminum":
+        key = "aluminium"
+    if key not in MATERIALS:
+        raise ValueError("material must be one of: " +
+                         ", ".join(sorted(MATERIALS)))
+    preset = dict(MATERIALS[key])
+    preset["name"] = key
+    return preset
+
+
+def relief_from_values(values, nu, nv, smooth=1, sky_cut=1.0, invert=True,
+                       mask=None):
+    """Turn 0..1 image values into 0..1 relief (1 = furthest out).
+
+    invert=True: dark = near = out (an AI depth PNG made by ai_depth.py has
+    near leaves dark). Values at or above sky_cut (bright = far sky) stay
+    flat (0). smooth: box blur radius in grid cells.
+    """
+    out = []
+    for value in values:
+        if value >= sky_cut:
+            out.append(0.0)
+        else:
+            out.append(1.0 - value if invert else value)
+    if smooth and smooth > 0:
+        out = blur_values_masked(out, nu, nv, smooth, mask)
+        # Smoothing flattens the range. Stretch it back with a soft curve
+        # (tanh around the median): most cells use the full depth range, and
+        # the extremes round off smoothly instead of being cut flat.
+        cells = sorted(v for k, v in enumerate(out) if mask is None or mask[k])
+        if cells:
+            n = len(cells) - 1
+            mid = cells[n // 2]
+            spread = 0.5 * (cells[int(0.95 * n)] - cells[int(0.05 * n)])
+            if spread > 1e-9:
+                out = [0.5 + 0.5 * math.tanh((v - mid) / spread) for v in out]
+    return clamp01(out)
+
+
+def wave_values(positions, wavelength, angle_deg=0.0):
+    """0..1 wave relief: 0.5 + 0.5 sin(2 pi s / wavelength).
+
+    s runs along the direction angle_deg on the wall (0 = waves move along
+    the wall, crests vertical; 90 = crests horizontal).
+    """
+    if wavelength <= 0.0:
+        raise ValueError("wavelength must be greater than zero.")
+    a = math.radians(angle_deg)
+    ca, sa = math.cos(a), math.sin(a)
+    return [0.5 + 0.5 * math.sin(2.0 * math.pi * (x * ca + z * sa) / wavelength)
+            for x, z in positions]
+
+
+def depths_from_relief(relief, relief_min, relief_max):
+    """Map 0..1 relief to metres between relief_min and relief_max."""
+    span = relief_max - relief_min
+    return [relief_min + span * r for r in relief]
+
+
+def corner_depths(depths, nu, nv, mask=None):
+    """Depth at the (nu+1) x (nv+1) cell corners: mean of the touching cells.
+
+    Row-major, row 0 at the bottom. Cells outside the mask are ignored.
+    """
+    out = []
+    for cj in range(nv + 1):
+        for ci in range(nu + 1):
+            total, count = 0.0, 0
+            for j in (cj - 1, cj):
+                for i in (ci - 1, ci):
+                    if 0 <= i < nu and 0 <= j < nv:
+                        k = j * nu + i
+                        if mask is None or mask[k]:
+                            total += depths[k]
+                            count += 1
+            out.append(total / count if count else 0.0)
+    return out
+
+
+def _inner_radius(theta, r, shape):
+    if shape == "hexagon":
+        sector = math.pi / 3.0
+        local = (theta % sector) - sector / 2.0
+        return r * math.cos(sector / 2.0) / math.cos(local)
+    if shape == "square":
+        return r / max(abs(math.cos(theta)), abs(math.sin(theta)))
+    return r
+
+
+def cell_rings(hx, hz, r, shape="circle"):
+    """Outer and inner rings of one perforated cell, centred on (0, 0).
+
+    outer: 16 points on the cell rectangle (half sizes hx, hz), counter-
+    clockwise from the bottom-left corner, corners included, 3 points per
+    edge. Neighbouring cells share their edge points exactly.
+    inner: 16 points of the hole in the same directions, or None if r <= 0.
+    Quads (outer[m], outer[m+1], inner[m+1], inner[m]) mesh the cell.
+    """
+    outer = [(-hx, -hz)]
+    for f in (-0.5, 0.0, 0.5):
+        outer.append((f * hx, -hz))
+    outer.append((hx, -hz))
+    for f in (-0.5, 0.0, 0.5):
+        outer.append((hx, f * hz))
+    outer.append((hx, hz))
+    for f in (0.5, 0.0, -0.5):
+        outer.append((f * hx, hz))
+    outer.append((-hx, hz))
+    for f in (0.5, 0.0, -0.5):
+        outer.append((-hx, f * hz))
+    if r <= 0.0:
+        return outer, None
+    inner = []
+    for ox, oz in outer:
+        theta = math.atan2(oz, ox)
+        rr = _inner_radius(theta, r, shape)
+        inner.append((rr * math.cos(theta), rr * math.sin(theta)))
+    return outer, inner
+
+
+def bilinear(u, w, d00, d10, d01, d11):
+    """Bilinear blend; u along x (0 left, 1 right), w along z (0 bottom)."""
+    return (d00 * (1 - u) * (1 - w) + d10 * u * (1 - w) +
+            d01 * (1 - u) * w + d11 * u * w)
+
+
+def screen_weight(preset, face_area, achieved, slat_area=None):
+    """Approximate screen weight in kg (solid area x thickness x density).
+
+    For slats pass slat_area = number of slats x height x fin width (the fin
+    depth is the preset thickness).
+    """
+    if preset["system"] == "slats":
+        area = slat_area or 0.0
+    else:
+        area = face_area * max(0.0, 1.0 - achieved)
+    return area * preset["thickness"] * preset["density"]
